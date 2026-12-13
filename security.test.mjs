@@ -170,3 +170,35 @@ test('all advertising categories are held or blocked before topic creation',asyn
         id++;
     }
 });
+
+ test('stale KV after Mini App verification does not trigger another challenge',async t=>{
+    const {AccessState}=await import('./worker.js');
+    const f=fixture(t), objects=new Map();
+    delete f.env.VERIFY_MODE;
+    f.env.ACCESS_STATE={idFromName:id=>id,get(id){
+        if(!objects.has(id)) {
+            const storage=new Map();
+            storage.put=storage.set.bind(storage);
+            storage.setAlarm=()=>{};
+            const instance=new AccessState({storage,blockConcurrencyWhile:fn=>fn()},f.env);
+            objects.set(id,{fetch:(url,options)=>instance.fetch(new Request(url,options))});
+        }
+        return objects.get(id);
+    }};
+    await f.send(2,'/start');
+    const token=f.gate(2).nonce;
+    const p=new URLSearchParams({auth_date:String(Math.floor(Date.now()/1000)),user:JSON.stringify({id:2})});
+    const key=createHmac('sha256','WebAppData').update('token').digest();
+    p.set('hash',createHmac('sha256',key).update([...p].map(pair=>pair.join('=')).join('\n')).digest('hex'));
+    assert.equal(await f.post({token,data:p.toString()},'/verify?n='+token),200);
+    f.db.delete('verified:2');
+    f.db.set('needs_verify:2','1');
+    await f.send(2,'hello');
+    assert.ok(f.calls.some(x=>x.chat_id==='-100123' && x.text==='hello'));
+    assert.equal(f.calls.filter(x=>x.text?.startsWith('请在 5 分钟')).length,1);
+    await f.send(1,'/reverify 2');
+    f.db.set('verified:2','v6');
+    await f.send(2,'again');
+    assert.ok(f.db.has('gate:2'));
+    assert.ok(!f.calls.some(x=>x.chat_id==='-100123' && x.text==='again'));
+});

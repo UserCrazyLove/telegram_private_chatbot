@@ -11,3 +11,11 @@ id = "144e1a28e94b438eaa36849ef3336694"
 
 [ai]
 binding = "AI"
+
+[[durable_objects.bindings]]
+name = "ACCESS_STATE"
+class_name = "AccessState"
+
+[[migrations]]
+tag = "access-v1"
+new_sqlite_classes = ["AccessState"]

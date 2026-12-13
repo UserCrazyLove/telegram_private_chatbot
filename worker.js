@@ -883,6 +883,7 @@ export default {
     // 【修复 #7】规范化环境变量，统一为字符串类型
     const normalizedEnv = {
         ...env,
+        TOPIC_MAP: consistentAccess(env),
         SUPERGROUP_ID: String(env.SUPERGROUP_ID),
         BOT_TOKEN: String(env.BOT_TOKEN)
     };
@@ -2230,4 +2231,68 @@ async function securityCallback(query,env,ctx) {
     const [,action,arg,page]=query.data.split(':');
     await tgCall(env,'answerCallbackQuery',{callback_query_id:query.id});
     return security(env,id,ctx,action,arg,Number(page)||0);
+}
+
+// Mini App and Telegram webhooks can hit different KV edge caches. Serialize
+// access changes per user and retain recent writes (including deletions).
+export class AccessState {
+    constructor(state, env) {
+        this.state = state;
+        this.kv = env.TOPIC_MAP;
+    }
+    async fetch(request) {
+        const {op,key,value,options} = await request.json();
+        const storage = this.state.storage;
+        return this.state.blockConcurrencyWhile(async () => {
+            if (op === 'get') {
+                const recent = await storage.get(key);
+                if (recent && recent.keepUntil > Date.now()) {
+                    const result = recent.expires <= Date.now() ? null : recent.value;
+                    return Response.json(options?.type === 'json' ? JSON.parse(result) : result);
+                }
+                return Response.json(await this.kv.get(key,options));
+            }
+            if (op === 'delete') await this.kv.delete(key);
+            else await this.kv.put(key,value,options);
+            const now = Date.now();
+            const expires = options?.expirationTtl ? now + options.expirationTtl*1000 : null;
+            const keepUntil = now + 600000;
+            await storage.put(key,{value:value ?? null, expires:expires ?? Number.MAX_SAFE_INTEGER,keepUntil});
+            await storage.setAlarm(keepUntil);
+            return Response.json(null);
+        });
+    }
+    async alarm() {
+        const storage = this.state.storage;
+        await this.state.blockConcurrencyWhile(async () => {
+            const next = await storage.getAlarm();
+            if (!next || next <= Date.now()) await storage.deleteAll();
+        });
+    }
+}
+
+function consistentAccess(env) {
+    const kv = env.TOPIC_MAP;
+    const objects = env.ACCESS_STATE;
+    if (!objects) return kv;
+    async function run(op,key,value,options) {
+        const match = /^(?:verified|needs_verify|gate|banned|reply6|cool|step2|done):([a-z0-9]+)$/.exec(key);
+        if (!match) {
+            if (op === 'put') return kv.put(key,value,options);
+            if (op === 'delete') return kv.delete(key);
+            return kv.get(key,options);
+        }
+        const stub = objects.get(objects.idFromName(match[1]));
+        const response = await stub.fetch('https://access.internal/',{
+            method:'POST',body:JSON.stringify({op,key,value,options})
+        });
+        if (!response.ok) throw new Error('Access state unavailable');
+        return response.json();
+    }
+    return {
+        get:(key,options)=>run('get',key,null,options),
+        put:(key,value,options)=>run('put',key,value,options),
+        delete:key=>run('delete',key),
+        list:options=>kv.list(options)
+    };
 }
