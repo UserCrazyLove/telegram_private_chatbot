@@ -202,3 +202,34 @@ test('all advertising categories are held or blocked before topic creation',asyn
     assert.ok(f.db.has('gate:2'));
     assert.ok(!f.calls.some(x=>x.chat_id==='-100123' && x.text==='again'));
 });
+
+test('admin lists identify the sender before a topic exists and retain numeric callback IDs',async t=>{
+    const f=fixture(t);
+    const from={id:22,first_name:'小明',last_name:'Chen',username:'ming_22'};
+    f.db.set('verified:22','v6');
+    await f.send(22,'商务推广',{from});
+    const buttons=()=>f.calls.at(-1).reply_markup.inline_keyboard.flat();
+    await f.send(1,'/review');
+    const item=buttons().find(x=>x.callback_data.startsWith('s:item:'));
+    assert.match(item.text,/小明 Chen @ming_22 · 22/);
+    await f.click(1,item.callback_data);
+    assert.match(f.calls.at(-1).text,/小明 Chen @ming_22 · 22/);
+    await f.click(1,buttons().find(x=>x.callback_data.startsWith('s:reject:')).callback_data);
+    for(const cmd of ['/banlog','/blacklist']) {
+        await f.send(1,cmd);
+        assert.match(buttons().find(x=>x.callback_data==='s:unban:22').text,/小明 Chen @ming_22 · 22/);
+    }
+    await f.send(1,'/unban 22');
+    await f.send(1,'/trust 22');
+    await f.send(1,'/whitelist');
+    assert.match(buttons().find(x=>x.callback_data==='s:untrust:22').text,/小明 Chen @ming_22 · 22/);
+});
+test('legacy lists fall back to topic title or numeric ID',async t=>{
+    const f=fixture(t);
+    f.db.set('user:32',JSON.stringify({title:'历史联系人'}));
+    for(const id of [32,33]) f.db.set('banned:'+id,'1');
+    await f.send(1,'/blacklist');
+    const keys=f.calls.at(-1).reply_markup.inline_keyboard.flat();
+    assert.equal(keys.find(x=>x.callback_data==='s:unban:32').text,'解封 历史联系人 · 32');
+    assert.equal(keys.find(x=>x.callback_data==='s:unban:33').text,'解封 33');
+});

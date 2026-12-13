@@ -381,6 +381,32 @@ function escapeMd(text) {
 }
 // ---------------- 话题控制面板 ----------------
 
+// Keep display names separate from callback IDs and admin identities.
+function contactName(user, id) {
+    if (!user || String(user.id) !== String(id)) return '';
+    const name = [user.first_name,user.last_name].filter(Boolean).join(' ')
+        .replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu,' ').replace(/\s+/g,' ').trim();
+    const handle = /^\w{1,32}$/.test(user.username || '') ? '@'+user.username : '';
+    return [name,handle].filter(Boolean).join(' ');
+}
+
+function contactLabel(name,id,short=false) {
+    if (short && Array.from(name).length>24) name=Array.from(name).slice(0,23).join('')+'…';
+    return (name ? name+' · ' : '')+id;
+}
+
+async function contactForAdmin(env,id,topic) {
+    if (!/^\d{1,16}$/.test(String(id))) return '';
+    const cached = await env.TOPIC_MAP.get('name6:'+id);
+    if (cached) return cached;
+    const rec = topic === undefined ? await safeGetJSON(env,'user:'+id,null) : topic;
+    if (rec?.title && rec.title!=='User' && rec.title!=='未知') return rec.title;
+    const chat = await tgCall(env,'getChat',{chat_id:id},2000);
+    const name = contactName(chat.result,id);
+    if (name) await env.TOPIC_MAP.put('name6:'+id,name,ttl(86400)).catch(()=>{});
+    return name;
+}
+
 function panelButton(text, action, userId) {
     return { text, callback_data: `adm:${action}:${userId}` };
 }
@@ -408,6 +434,7 @@ async function getUserState(env, userId) {
     const banned = await env.TOPIC_MAP.get(`banned:${userId}`);
     return {
         rec,
+        displayName: await contactForAdmin(env,userId,rec),
         closed: !!(rec && rec.closed),
         banned: !!banned,
         verified: verifiedV6(verified),
@@ -424,7 +451,7 @@ function buildPanelText(userId, threadId, state) {
     if (status.length === 0) status.push("✅ 正常");
 
     return `🛠️ **控制面板**\n\n` +
-        `👤 话题: ${escapeMd(state.rec?.title || "未知")}\n` +
+        `👤 用户: ${escapeMd(state.displayName || "未知")}\n` +
         `🆔 UID: \`${userId}\`\n` +
         `🧵 Topic: \`${threadId}\`\n` +
         `状态: ${status.join(" / ")}\n\n` +
@@ -538,7 +565,7 @@ async function performAdminAction(action, userId, threadId, env) {
         case "info": {
             const state = await getUserState(env, userId);
             const verifyText = state.trusted ? "🌟 永久信任" : (state.verified ? "✅ 已验证" : "❌ 未验证");
-            const text = `👤 **用户信息**\nUID: \`${userId}\`\nTopic ID: \`${threadId}\`\n话题标题: ${escapeMd(state.rec?.title || "未知")}\n验证状态: ${verifyText}\n封禁状态: ${state.banned ? "🚫 已封禁" : "✅ 正常"}\n对话状态: ${state.closed ? "🚫 已关闭" : "✅ 正常"}\nLink: [点击私聊](tg://user?id=${userId})`;
+            const text = `👤 **用户信息**\nUID: \`${userId}\`\nTopic ID: \`${threadId}\`\n姓名: ${escapeMd(state.displayName || "未知")}\n验证状态: ${verifyText}\n封禁状态: ${state.banned ? "🚫 已封禁" : "✅ 正常"}\n对话状态: ${state.closed ? "🚫 已关闭" : "✅ 正常"}\nLink: [点击私聊](tg://user?id=${userId})`;
             return { ok: true, toast: "用户信息已发送", text };
         }
         default:
@@ -644,8 +671,8 @@ async function isAdminPrivateChat(msg, env) {
 
 function consoleTopicButton(item) {
     const icon = item.closed ? "🚫" : "💬";
-    const title = (item.title || "未知").substring(0, 24);
-    return { text: `${icon} ${title}`, callback_data: `t:${item.userId}` };
+    const title = item.title || "未知";
+    return { text: `${icon} ${contactLabel(title,item.userId,true)}`, callback_data: `t:${item.userId}` };
 }
 
 // 话题列表：thread_id 越大越新，据此排序取最近若干个
@@ -722,7 +749,10 @@ async function loadRecentTopics(env) {
 
 async function buildConsoleView(env) {
     const items = await loadRecentTopics(env);
-    const rows = items.map(it => [consoleTopicButton(it)]);
+    const rows = await Promise.all(items.map(async it => {
+        const title = await env.TOPIC_MAP.get('name6:'+it.userId) || it.title;
+        return [consoleTopicButton({...it,title})];
+    }));
     rows.push([button("🛡 安全中心", "s:home")]);
     rows.push([{ text: "🔄 刷新列表", callback_data: "t:list" }]);
 
@@ -2056,6 +2086,10 @@ async function moderate(msg,env,ctx,trusted) {
     const id = msg.chat.id;
     const kv = env.TOPIC_MAP;
     if (await kv.get(`banned:${id}`)) return 'ban';
+    const display = contactName(msg.from,id);
+    if (display && await kv.get('name6:'+id)!==display) {
+        await kv.put('name6:'+id,display,ttl(2592000)).catch(()=>{});
+    }
     if (trusted) return forwardToTopic(msg,id,`user:${id}`,env,ctx);
     const cfg = await protection(env);
     const known = !!await kv.get(`reply6:${id}`);
@@ -2161,7 +2195,7 @@ async function security(env, admin, ctx, action='home', arg='', page=0) {
     }
     if (['trust','untrust','unban','reverify','ban'].includes(action) && /^\d{1,16}$/.test(arg)) {
         const result=await performAdminAction(action==='reverify'?'reset':action,arg,null,env);
-        return show(result.toast);
+        return show(result.toast+' · '+contactLabel(await contactForAdmin(env,arg),arg));
     }
     if (action==='forget' && /^[a-f0-9]{32}$/.test(arg)) {
         await kv.delete('spam6:'+arg); return show('模板已删除，用户需单独解封。');
@@ -2175,7 +2209,7 @@ async function security(env, admin, ctx, action='home', arg='', page=0) {
         if (action==='item') {
             rows.push([b('放行文字','allow:'+arg),b('丢弃','drop:'+arg)], [b('封禁一天','temp:'+arg), b('永久封禁','reject:'+arg)]);
             if (hash) rows.push([b('封禁并标记模板','mark:'+arg)]);
-            return show(`用户 ${id} · ${rec.score} 分 · ${rec.reasons.join('、') || '极严模式'}\n${new Date(rec.now).toISOString()}\n仅展示并可放行文字、说明及链接\n\n${content(msg)}`);
+            return show(`用户 ${contactLabel(contactName(msg.from,id) || await contactForAdmin(env,id),id)} · ${rec.score} 分 · ${rec.reasons.join('、') || '极严模式'}\n${new Date(rec.now).toISOString()}\n仅展示并可放行文字、说明及链接\n\n${content(msg)}`);
         }
         if (action==='allow') {
             if (await kv.get('banned:'+id) || !verifiedV6(await kv.get('verified:'+id))) return show('用户已封禁或验证失效。');
@@ -2189,7 +2223,7 @@ async function security(env, admin, ctx, action='home', arg='', page=0) {
         }
         await kv.delete(key);
         rows.push([b('继续审核','review')]);
-        return show('已处理。');
+        return show('已处理 · '+contactLabel(contactName(msg.from,id) || await contactForAdmin(env,id),id));
     }
     const prefixes={review:'review6:',blacklist:'banned:',whitelist:'white6:',banlog:'log6:',templates:'spam6:'};
     if (Object.hasOwn(prefixes,action)) {
@@ -2201,13 +2235,19 @@ async function security(env, admin, ctx, action='home', arg='', page=0) {
             if (action==='review' || action==='banlog') {
                 const r=await readKV(env,name);
                 if (!r) continue;
-                if (action==='review') rows.push([b(`${r.msg.chat.id} · ${r.score} 分 · ${r.reasons[0] || '审核'}`,'item:'+key)]);
+                if (action==='review') rows.push([b(`${contactLabel(contactName(r.msg.from,r.msg.chat.id) || await contactForAdmin(env,r.msg.chat.id),r.msg.chat.id,true)} · ${r.score} 分 · ${r.reasons[0] || '审核'}`,'item:'+key)]);
                 else {
-                    lines.push(`${new Date(r.now).toISOString()} ${r.id} ${r.reason}`);
-                    rows.push([b('解封 '+r.id,'unban:'+r.id)]);
+                    const display=await contactForAdmin(env,r.id);
+                    lines.push(new Date(r.now).toISOString()+' '+contactLabel(display,r.id)+' '+r.reason);
+                    rows.push([b('解封 '+contactLabel(display,r.id,true),'unban:'+r.id)]);
                 }
-            } else if (action==='templates') rows.push([b(`删除 ${key.slice(0,10)} 来源 ${await kv.get(name)}`,'forget:'+key)]);
-            else rows.push([action==='blacklist'?b('解封 '+key,'unban:'+key):b('取消信任 '+key,'untrust:'+key)]);
+            } else if (action==='templates') {
+                const source=await kv.get(name);
+                rows.push([b('删除 '+key.slice(0,10)+' 来源 '+contactLabel(await contactForAdmin(env,source),source,true),'forget:'+key)]);
+            } else {
+                const label=contactLabel(await contactForAdmin(env,key),key,true);
+                rows.push([action==='blacklist'?b('解封 '+label,'unban:'+key):b('取消信任 '+label,'untrust:'+key)]);
+            }
         }
         if (page>0) rows.push([b('上一页',`${action}::${page-1}`)]);
         if (keys.length>(page+1)*8) rows.push([b('下一页',`${action}::${page+1}`)]);
