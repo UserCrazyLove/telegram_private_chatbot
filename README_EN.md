@@ -1,156 +1,153 @@
-# Telegram Private Chatbot (v6.0)
+# Telegram Private Chatbot
 
-[![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jikssha/telegram_private_chatbot)
-![GitHub stars](https://img.shields.io/github/stars/jikssha/telegram_private_chatbot?style=social)
-![License](https://img.shields.io/badge/License-MIT-blue.svg)
-[![Telegram](https://img.shields.io/badge/Telegram-DM-blue?style=social&logo=telegram)](https://t.me/vaghr_wegram_bot)
+[简体中文](README.md) · **English** · [Deploy](#deploy-to-cloudflare) · [Admin commands](#admin-commands) · [Troubleshooting](#troubleshooting)
 
-[🇺🇸 English](README_EN.md) | [🇨🇳 简体中文](README.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/) [![Telegram Bot API](https://img.shields.io/badge/Telegram-Bot%20API-26A5E4?logo=telegram&logoColor=white)](https://core.telegram.org/bots/api)
 
-Cloudflare Workers bot with Turnstile, topic routing and spam moderation. Upgrading requires a new `WEBHOOK_SECRET` and webhook registration. Existing trusted users, bans and topics are retained. Other users verify again.
+Receive private messages through a Telegram bot. Each visitor gets a separate topic in a private admin group. Reply in the topic and the bot delivers your message to the visitor’s private chat. Visitors can reach you without joining the group or knowing your personal account.
 
-Deploy a free, enterprise-grade customer service system utilizing Cloudflare's powerful edge computing network without purchasing any servers.
+> **Upstream** — This project is based on [jikssha/telegram_private_chatbot](https://github.com/jikssha/telegram_private_chatbot) and is now independently maintained by [UserCrazyLove](https://github.com/UserCrazyLove/telegram_private_chatbot). Thank you to the upstream author and contributors for the original two-way messaging and topic management implementation.
 
----
+## How messages are handled
 
-## 📑 Table of Contents
-
-* [✨ Key Features](#-key-features)
-* [🛠️ Administrator Commands](#-administrator-commands)
-* [🚀 Deployment Tutorial](#-deployment-tutorial)
-    * [Method 1: One-Click Deploy via GitHub (Recommended)](#method-1-one-click-deploy-via-github-recommended-)
-    * [Method 2: Manual Deployment](#method-2-manual-deployment-simple--direct)
-    * [Final Step: Activate Webhook](#final-step-activate-webhook-crucial)
-* [❓ FAQ](#-faq)
-* [📈 Star History](#-star-history)
-
----
-
-## ✨ Key Features
-
-Version 4.0 removes all unstable external API dependencies, focusing on **extreme speed** and **absolute stability**.
-
-| Feature | Description |
-| :--- | :--- |
-| **Verification** | Turnstile Mini App by default, optional two-step local challenge. Verification lasts 30 days. |
-| **Anti-spam** | Private `/security` console, automatic bans and review queue. |
-| **💬 Topic Group Management** | Utilizes **Telegram Forum Topics** to automatically create a separate topic for each private chat user, isolating messages for organized management. |
-| **👮 Invisible Command System** | Automatically **intercepts** commands starting with `/` sent by users to prevent harassment. Admin commands are only effective within the administrator group. |
-| **🔒 Permission Control** | Powerful command set: Supports **Ban (/ban)**, **Unban (/unban)**, **Close Ticket (/close)**, and **Trust (/trust)** operations. |
-| **☁️ Serverless** | Runs entirely on Cloudflare Workers. **Zero cost**, server-free, maintenance-free, and handles high concurrency. |
-| **📸 Multimedia Support** | Perfectly supports two-way forwarding of text, images, videos, files, and other message formats without losing any details. |
-
----
-
-## 🛠️ Administrator Commands
-
-> **Note**: The following commands are only effective within **topics in the administrator group**. Commands sent by users in private chats will be silently intercepted and will not disturb administrators.
-
-| Command | Action | Scenario |
-| :--- | :--- | :--- |
-| `/close` | **Force Close Chat**<br>The bot will notify the user that the chat has ended and reject new messages. | Ticket resolved; politely ending the consultation. |
-| `/open` | **Reopen Chat**<br>Resumes message forwarding for the user. | Accidental closure, or the user needs to contact again. |
-| `/ban` | **Ban User**<br>The bot will completely ignore all messages from this user (no notification). | Malicious spamming, ad bots. |
-| `/unban` | **Unban User**<br>Restores the user's normal communication permissions. | Giving a second chance. |
-| `/trust` | **Permanent Trust**<br>The user will be permanently exempt from CAPTCHA verification (never expires). | Acquaintances, VIP clients, long-term partners. |
-| `/reset` | **Reset Verification**<br>Forcibly clears the user's verification status; re-verification required next time. | Testing verification flow, or suspected account compromise. |
-| `/info` | **View Info**<br>Displays the current user's UID, Topic ID, and profile link. | Checking user details. |
-
----
-
-## 🚀 Deployment Tutorial
-
-### Prerequisites
-1.  **Telegram Bot**: Apply for a bot from [@BotFather](https://t.me/BotFather) and get the `Token`.
-    * *Important*: Turn off **Group Privacy** in BotFather (`/mybots` > Settings > Group Privacy > Turn off).
-2.  **Administrator Group**: Create a Telegram group and **enable Topics**.
-    * Add the bot to the group and set it as an **Administrator** (grant "Manage Topics" permission).
-    * Get the Group ID (usually starts with `-100`).
-    > **Tip for getting SUPERGROUP_ID**: In Telegram Desktop, right-click any message in the group and copy the message link. The link will contain a segment like `-100xxxxxxxxxx` or `xxxxxxxxxx`. If you only see numbers `xxxxxxxxxx`, add `-100` in front to get the full `SUPERGROUP_ID` (same applies to private channels/groups).
-
-### Method 1: One-Click Deploy via GitHub (Recommended ★)
-
-This is the simplest automated deployment method. Cloudflare will automatically redeploy your Worker when you update your GitHub repository.
-
-1.  **Fork this repository** to your GitHub account.
-2.  Log in to the [Cloudflare Dashboard](https://dash.cloudflare.com/).
-3.  Navigate to **Workers & Pages** -> **Create Application**.
-4.  Click the **Connect to Git** tab.
-5.  Authorize Cloudflare to access your GitHub and select the `telegram_private_chatbot` repository you just forked.
-6.  **Configure Deployment**:
-    * Project Name: `telegram-private-chatbot` (or any name).
-    * Production Branch: Usually `main` or `master`.
-    * Keep others as default and click **Save and Deploy**.
-7.  **⚠️ Crucial Step: Bind Database & Variables**
-    * After deployment, go to the **Settings** -> **Variables** page of the Worker.
-    * **Bind KV Database** (Required):
-        * In the Cloudflare sidebar menu **KV**, create a new Namespace (e.g., named `TOPIC_MAP`).
-        * Go back to the Worker's Variables page, scroll down to **KV Namespace Bindings**.
-        * Click **Add binding**, set Variable name to `TOPIC_MAP` (must be uppercase), and select the Namespace you just created.
-    * **Add Environment Variables**:
-        * `BOT_TOKEN`: Your bot token.
-        * `SUPERGROUP_ID`: Your group ID (e.g., -100123...).
-8.  **Final Step**: After configuration, go to the **Deployments** tab at the top, find the latest deployment record, and click **Retry deployment** on the right to apply variables.
-
-### Method 2: Manual Deployment (Simple & Direct)
-
-If you don't want to link GitHub, you can copy the code directly.
-
-1.  Log in to [Cloudflare Dashboard](https://dash.cloudflare.com/).
-2.  Go to **Workers & Pages** -> **Create Application** -> **Create Worker**, start from `Hello World`.
-3.  Name your Worker and click **Deploy**.
-4.  Click **Edit code**, copy and paste all code from `worker.js` in this project, overwriting the original code.
-5.  Click **Deploy** in the top right corner.
-6.  **Configure KV & Variables**:
-    * Go to **Settings** -> **Variables**.
-    * Add KV Binding: Variable name `TOPIC_MAP`, bind to a KV database.
-    * Add Environment Variables: `BOT_TOKEN` and `SUPERGROUP_ID`.
-    * Click **Save and Deploy**.
-
----
-
-### Final Step: Activate Webhook (Crucial)
-
-Keep `TOPIC_MAP`, `BOT_TOKEN` and `SUPERGROUP_ID`. Set a random `WEBHOOK_SECRET` secret, e.g. 32 random bytes encoded as hex. Set `PUBLIC_ORIGIN` to the HTTPS origin without a trailing slash. Register that hostname in Turnstile and set `TURNSTILE_SITE_KEY` and secret `TURNSTILE_SECRET`. The bot opens `/verify` in a Telegram Mini App. For local mode explicitly set `VERIFY_MODE=local` before first setup. Saved console settings override defaults.
-
-Deploy, then set the same `PUBLIC_ORIGIN`, `WEBHOOK_SECRET` and `BOT_TOKEN` environment variables in your local PowerShell session and run the command below. Check for `ok=true`.
-```powershell
-$body = @{
-    url = $env:PUBLIC_ORIGIN
-    secret_token = $env:WEBHOOK_SECRET
-    allowed_updates = @('message','callback_query')
-} | ConvertTo-Json
-Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$($env:BOT_TOKEN)/setWebhook" -ContentType 'application/json' -Body $body
+```mermaid
+flowchart LR
+    A[Visitor] --> B{Verification and screening}
+    B -->|Pass| C[Private admin topic]
+    B -->|Suspicious| D[Review queue]
+    B -->|Clear spam| E[Silent ban]
+    D -->|Approve text| C
+    C -->|Admin reply| A
 ```
 
-Use `/security` in admin private chat. Configure `ADMIN_IDS` as comma-separated numeric IDs for emergency alerts. Default strict mode holds suspicious messages for `/review` for seven days. Approval sends text snapshots only. `/wordlist`, `/addword`, `/delword`, `/banlog`, `/unban ID`, `/trust ID` and `/untrust ID` manage rules and access. Trust bypasses screening. Remove incorrectly learned templates separately. Ban logs expire after 30 days.
+Strict mode is the default. Visitors send `/start` and complete Turnstile inside Telegram. Verification lasts 30 days. New visitors start with text and can send media after a successful admin reply. The bot interface is in Chinese.
 
-New users can send media after an admin replies. Only captions and metadata are screened, without OCR or QR decoding. Optional Workers AI binding `AI` is disabled by default. Enabling it shares up to 1500 characters of eligible messages with the model and may incur charges. KV is eventually consistent, so counts and duplicate suppression are best effort. Monitor usage. Run `node --test security.test.mjs` on Node 22.12+.
+| Scenario | Default behavior |
+| --- | --- |
+| Ordinary inquiry | Create or reuse the visitor’s topic and deliver the screened text snapshot |
+| Links or contact details from new users, suspected promotions | Hold for `/review`. An admin can approve text, discard the item or ban the sender |
+| Clear spam, confirmed templates or custom block rules | Block before topic creation, clear verification and silently ignore further messages |
+| Coordinated spam | After 20 distinct accounts are automatically banned in five minutes, only trusted users can send directly for 30 minutes |
 
----
+Screening checks obfuscated text, hidden links and repeated templates. Built-in rules cover gambling, sexual solicitation, scams, crypto trading ads and channel or bot promotions. Media screening covers captions and filenames. It does **not** read text or QR codes inside images. Admins can review false positives and reverse bans.
 
-## ❓ FAQ
-
-**Q: Why does clicking the verification button do nothing?**
-A: Please check if the Webhook is set correctly. You must ensure Telegram is allowed to send `callback_query` events. Please perform the reset operation in the "Final Step" above.
-
-**Q: Why can't the bot create topics in the group?**
-A: Please ensure: 1. Group ID is correct (starts with -100); 2. Topics are enabled in the group; 3. The bot is an administrator and has "Manage Topics" permission.
-
----
-
-## 🔒 Security Note
+## Deploy to Cloudflare
 
 > [!IMPORTANT]
-> Please keep your Bot API Token and Secret Token safe, as this information is critical to the security of your service.
+> [wrangler.toml](wrangler.toml) targets this repository’s production instance. **Replace the `TOPIC_MAP` namespace ID with your own before enabling automatic builds.** Already running the bot? See [upgrading an existing instance](#upgrading-an-existing-instance).
 
-When rotating `WEBHOOK_SECRET`, repeat the registration step with the same new value.
+### 1. Prepare Telegram
 
----
+1. Create a bot with [@BotFather](https://t.me/BotFather) and save the token.
+2. Create a private supergroup with topics enabled. Make the bot an admin with permission to manage topics, pin messages and delete messages. Invite only trusted members because they can read visitor messages.
+3. Record the numeric supergroup ID starting with `-100` and your Telegram admin IDs.
 
-## 📈 Star History
+### 2. Create storage and deploy
 
-[![Star History Chart](https://api.star-history.com/svg?repos=jikssha/telegram_private_chatbot&type=Date)](https://star-history.com/#jikssha/telegram_private_chatbot&Date)
+Install Git and Node.js 22.12 or newer. If you plan to use GitHub builds, commit the configuration to your own repository copy.
 
----
-**If this project helps you, please give it a Star ⭐️!**
+```sh
+git clone https://github.com/UserCrazyLove/telegram_private_chatbot.git
+cd telegram_private_chatbot
+npx wrangler login
+npx wrangler kv namespace create TOPIC_MAP
+```
+
+In [wrangler.toml](wrangler.toml), replace the existing `id` under `[[kv_namespaces]]` with the new namespace ID. Change the top-level `name` if needed. Keep `keep_vars = true`, the `ACCESS_STATE` binding and `[[migrations]]`. You can remove the `[ai]` section if you will not use Workers AI.
+
+```sh
+npx wrangler deploy
+```
+
+Save the HTTPS address from the output. Configure the Worker before registering the webhook. For future deployments, run the same command or connect your own repository to Cloudflare Workers Builds.
+
+### 3. Configure verification and variables
+
+Create a Managed Turnstile widget in the [Cloudflare dashboard](https://dash.cloudflare.com/). Add the actual hostname, such as `bot.example.org`. Open your Worker’s **Settings → Variables and Secrets**, add the following values and deploy the changes.
+
+| Name | Type | Purpose |
+| --- | --- | --- |
+| `BOT_TOKEN` | Secret | Token from BotFather |
+| `WEBHOOK_SECRET` | Secret | Random secret matching the value registered with Telegram |
+| `SUPERGROUP_ID` | Text | Admin group ID including the minus sign |
+| `PUBLIC_ORIGIN` | Text | HTTPS origin such as `https://bot.example.org`, without a path or trailing slash |
+| `TURNSTILE_SITE_KEY` | Text | Turnstile site key |
+| `TURNSTILE_SECRET` | Secret | Turnstile server secret, separate from the webhook secret |
+| `ADMIN_IDS` | Optional text | Comma-separated private console admin IDs and emergency alert recipients. If omitted, the bot checks group admin status |
+| `VERIFY_MODE` | Optional text | Set `local` for a two-step challenge without Turnstile keys. Saved console settings take precedence |
+| `RAID_LIMIT` | Optional text | Emergency threshold, default `20`, range 2–100 |
+| `AI_MODEL` | Optional text | Compatible Workers AI model for classification |
+| `API_BASE` | Optional text | Custom Telegram Bot API base URL. Use only a trusted endpoint |
+
+Generate a webhook secret with `node -p "require('node:crypto').randomBytes(32).toString('hex')"`. Store secrets in a password manager and keep them out of Git and chat history.
+
+### 4. Register the webhook
+
+Run the following in PowerShell 7. Use the same values you configured in Cloudflare. Local verification also requires the Worker HTTPS URL for webhook registration.
+
+```powershell
+$token = Read-Host 'Bot Token' -MaskInput
+$secret = Read-Host 'WEBHOOK_SECRET' -MaskInput
+$origin = (Read-Host 'Worker HTTPS URL').Trim().TrimEnd('/')
+$body = @{
+    url = $origin
+    secret_token = $secret
+    allowed_updates = @('message', 'callback_query')
+} | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$token/setWebhook" -ContentType 'application/json' -Body $body
+```
+
+Check for `ok=true`. From a regular account, send `/start`, complete verification and send `hello`. Reply in the corresponding group topic and confirm delivery in both directions. From an admin account, send `/security` privately to the bot.
+
+## Upgrading an existing instance
+
+- Keep your Worker name, domain, KV ID, secrets and `ACCESS_STATE` migration history. Compare `wrangler.toml` before merging. `keep_vars` preserves dashboard variables. Declare KV, AI and Durable Object bindings explicitly in the configuration.
+- When upgrading from v5, add the webhook and verification settings and register the webhook with `secret_token`. Existing topics, bans and trusted users carry over. Other users verify again.
+- Keep your existing KV data. Check production deployments, bindings and variables after each update. Register the webhook again if the URL, bot token, webhook secret or subscribed events change.
+
+## Admin commands
+
+### Private chat with the bot
+
+| Command | Action |
+| --- | --- |
+| `/menu`, `/topics`, `/start` | Browse recent topics |
+| `/security`, `/antispam`, `/spamstats` | View daily statistics and manage protection levels, verification, media permissions and AI review |
+| `/review` | Inspect held messages, scores and reasons. Approval sends only text, captions and links |
+| `/banlog`, `/blacklist`, `/whitelist` | Browse ban history, banned users and trusted users |
+| `/ban ID`, `/unban ID`, `/reverify ID` | Ban, unban or require verification again |
+| `/trust ID`, `/untrust ID` | Grant or revoke permanent trust. Trusted users bypass verification and content screening |
+| `/wordlist`, `/templates` | Manage categories, custom rules and confirmed templates |
+| `/addword RULE`, `/delword RULE` | Add or remove an exact rule |
+| `/threshold 35` | Switch to a custom review threshold |
+
+Lists show the visitor’s display name, @username and Telegram ID when available. Use the visitor’s numeric ID for `ID` arguments.
+
+`/addword 高价收币+秒结` requires both phrases. `/addword re:^测试[甲乙]` uses restricted regular expressions. With automatic bans enabled, custom matches trigger a ban. Avoid overly broad terms. To reverse an incorrect template ban, remove the template in `/templates` and run `/unban ID`.
+
+### Inside an admin topic
+
+Send a regular message to reply to the visitor. Use `/menu` for topic controls, `/info` for user details and `/close` or `/open` to pause or resume a conversation. `/ban`, `/unban`, `/trust`, `/untrust` and `/reset` target the current topic’s visitor without an ID.
+
+`/cleanup` scans for deleted topics and removes associated user mappings and verification records. `/help` lists group commands.
+
+## Data and privacy
+
+- `TOPIC_MAP` stores topic mappings, permissions and moderation data. Up to ten text messages can wait for verification for six minutes. Review items expire after seven days and ban logs after 30 days. Expired logs do not lift permanent bans.
+- `ACCESS_STATE` uses SQLite Durable Objects to coordinate recent access changes between the Mini App and Telegram webhooks. Rate counters and template deduplication remain subject to KV eventual consistency.
+- Workers AI is off by default. Bind `AI` and enable it in `/security` to send up to 1,500 characters from eligible messages to the model. Suspicious results and inference errors go to manual review. Consider privacy requirements and Cloudflare usage charges before enabling it.
+
+## Troubleshooting
+
+| Symptom | Check first |
+| --- | --- |
+| Bot stops responding after an update | Verify `TOPIC_MAP`, `BOT_TOKEN` and `SUPERGROUP_ID` in production. HTTP 403 suggests mismatched webhook secrets. HTTP 503 can indicate a missing `WEBHOOK_SECRET` |
+| Verification fails or repeats | Open the latest button inside Telegram. Check `PUBLIC_ORIGIN`, the Turnstile hostname and the `ACCESS_STATE` binding |
+| Verified messages do not reach the group | Check `/review`, `/blacklist`, closed topics and the bot’s topic management permissions |
+| Admin buttons or names look outdated | Send `/menu` or `/security` again to open a fresh panel |
+
+## Development and license
+
+[worker.js](worker.js) contains the Worker, verification page and Durable Object. Run `node --test security.test.mjs` to execute the [mocked tests](security.test.mjs) locally without live credentials.
+
+Distributed under the [MIT License](LICENSE). The original copyright notice is preserved, `Copyright (c) 2025 Vaghr`. See this repository’s [commit history](https://github.com/UserCrazyLove/telegram_private_chatbot/commits/main/).
