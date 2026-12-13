@@ -1,4 +1,4 @@
-# 🤖 Telegram Private Chatbot (v5.3) 
+# 🤖 Telegram Private Chatbot (v6.0)
 
 [![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jikssha/telegram_private_chatbot)
 ![GitHub stars](https://img.shields.io/github/stars/jikssha/telegram_private_chatbot?style=social)
@@ -6,32 +6,9 @@
 [![Telegram](https://img.shields.io/badge/Telegram-DM-blue?style=social&logo=telegram)](https://t.me/vaghr_wegram_bot)
 [🇺🇸 English](README_EN.md) | [🇨🇳 简体中文](README.md)
 
-**Telegram Private Chatbot** 是一个基于 **Cloudflare Workers** 的高性能 Telegram 双向私聊机器人。它专为解决 Telegram 上的垃圾广告骚扰而生，拥有 0 延迟的本地人机验证系统、强大的管理员指令集以及无缝的消息转发体验。
+基于 Cloudflare Workers 的 Telegram 双向私聊机器人。支持 Turnstile 验证、广告拦截、审核队列和管理员话题面板。
 
-无需购买服务器，利用 Cloudflare 强大的边缘计算网络，即可免费部署一套企业级的客户服务系统。
-
----
-
-<details>
-<summary>📢 <b>v5.1 版本重要更新公告 (2026-01-05)</b></summary>
-   
-### 主要修复：
-- **自动话题修复**：被删除话题用户不再转发到 General，会自动新建话题。
-- **话题无限循环修复**：针对创建失败添加重试机制，最多重试 3 次。
-- **消息路由规范化**：修复字符串与数字混用问题，统一规范化为 String 类型。
-- **并发验证加固**：添加验证锁机制，彻底杜绝并发绕过漏洞。
-- **数据读取保护**：实现 `safeGetJSON()` 安全读取机制，防止 KV 数据损坏导致崩溃。
-- **验证系统重构**：改用索引方案，完全避免按钮回调截断问题，100% 可用。
-   
-### 更新功能：
-**批量清理工具**：/cleanup  # 扫描并清理已删除话题的用户数据
-
-### ⚠️ 更新指南：
-Fork用户可直接点击sync 更新同步，自动更新
-手动部署用户复制worker.js代码到worker,重新部署一次
-</details>
-
----
+> **升级提醒**　请先阅读[新版激活步骤](#最后一步激活-webhook-至关重要)。必须配置 WEBHOOK_SECRET 并重新注册 Webhook。旧用户首次联系需要重新验证，原白名单、黑名单和话题映射继续有效。
 
 ## 📑 目录 (Table of Contents)
 
@@ -52,8 +29,8 @@ v4.0 版本移除了所有不稳定的外部 API 依赖，专注于**极致的�
 
 | 特性 | 描述 |
 | :--- | :--- |
-| **⚡ 0 延迟验证** | 采用**本地精选常识题库**。秒开秒验，彻底告别网络超时与接口报错，验证成功率 100%。 |
-| **🛡️ 智能防骚扰** | **短 ID 机制**修复了 Telegram 按钮点击失效的 Bug。验证通过后提供 **30 天免打扰期**，兼顾安全与用户体验。 |
+| **🔐 人机验证** | 默认使用 Telegram Mini App + Turnstile，可切换两轮本地验证。普通验证有效期为 30 天。 |
+| **🛡️ 反垃圾** | 按风险拦截或送审，管理员私聊发送 `/security` 管理。 |
 | **💬 话题群组管理** | 利用 **Telegram Forum Topics** 功能，自动为每位私聊用户创建一个独立的话题，消息隔离，管理井井有条。 |
 | **👮 隐形指令系统** | 自动**拦截**用户端发送的 `/` 开头指令，防止普通用户骚扰管理员。管理指令仅在管理员群组内生效。 |
 | **🔒 权限控制** | 强大的指令集：支持 **封禁 (/ban)**、**解封 (/unban)**、**结单 (/close)** 和 **永久信任 (/trust)** 等操作。 |
@@ -66,7 +43,7 @@ v4.0 版本移除了所有不稳定的外部 API 依赖，专注于**极致的�
 
 > **注意**：以下指令仅在 **管理员群组的话题内** 有效。用户在私聊窗口发送指令会被静默拦截，不会对管理员造成骚扰。
 >
-> **两种操作方式**：① 话题里有一张**自动置顶的控制面板**，直接点按钮即可；② 发送命令（支持 `/close@你的机器人` 写法）。首次部署后命令菜单会自动注册，在群里输入 `/` 即可看到全部指令；若菜单没出现，访问一次 `https://你的worker域名/?setup=1` 手动注册。
+> 管理员可使用话题内置顶面板或指令。第一次有效 Webhook 请求后自动注册命令菜单。手动访问 `/?setup=1` 时需携带 `X-Telegram-Bot-Api-Secret-Token` 请求头。
 
 | 指令 | 作用 | 适用场景 |
 | :--- | :--- | :--- |
@@ -91,6 +68,8 @@ v4.0 版本移除了所有不稳定的外部 API 依赖，专注于**极致的�
 | 私聊发送 | 效果 |
 | :--- | :--- |
 | `/start` `/menu` `/topics` | 打开控制台，列出最近的话题，点击进入详情并操作（关闭/恢复、封禁/解封、永久信任、重置验证、用户信息） |
+| `/security` `/review` `/banlog` | 安全中心、待审核、封禁日志 |
+| `/wordlist` `/blacklist` `/whitelist` | 词库、黑名单、白名单 |
 | `/help` | 查看全部指令 |
 | 其它指令 | 提示"请在群组话题内执行" |
 | 普通文本 | 静默忽略，不刷屏 |
@@ -153,17 +132,30 @@ v4.0 版本移除了所有不稳定的外部 API 依赖，专注于**极致的�
 
 ### 最后一步：激活 Webhook (至关重要)
 
-无论使用哪种部署方式，最后都需要手动告诉 Telegram 你的 Worker 地址。请在浏览器中**严格按顺序**访问以下 URL：
+1. 保留 `TOPIC_MAP`、`BOT_TOKEN`、`SUPERGROUP_ID`。在 Worker Secrets 中设置 `WEBHOOK_SECRET`，建议使用 32 字节随机数的十六进制文本。与 Telegram 的 `secret_token` 必须完全一致。缺少密钥会返回 503，密钥不符会返回 403。
+2. 设置 `PUBLIC_ORIGIN` 为 Worker 的 HTTPS 地址，例如 `https://bot.example.org`，不带路径或尾部斜杠。在 Cloudflare Turnstile 创建托管型组件，将同一域名加入主机名列表。配置 `TURNSTILE_SITE_KEY` 和 Secret `TURNSTILE_SECRET`。验证页在 `/verify`，由机器人发出的 Mini App 按钮打开。服务端检查 Telegram 签名、时间、用户身份、挑战及 Turnstile 返回值。
+3. 可选配置 `ADMIN_IDS`，用逗号分隔管理员数字 ID。未指定时按群管理员身份判断。首次部署想使用本地验证可设 `VERIFY_MODE=local`。安全中心保存的设置优先。Turnstile 配置失败不会自动降级。
+4. 部署 Worker。在本地 PowerShell 进程中提供与 Worker 一致的 `PUBLIC_ORIGIN`、`WEBHOOK_SECRET` 和 `BOT_TOKEN` 环境变量后执行以下命令。不要把密钥提交到仓库。
+```powershell
+$body = @{
+    url = $env:PUBLIC_ORIGIN
+    secret_token = $env:WEBHOOK_SECRET
+    allowed_updates = @('message','callback_query')
+} | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$($env:BOT_TOKEN)/setWebhook" -ContentType 'application/json' -Body $body
+```
 
- **设置新 Webhook**：
-    ```
-   (https://api.telegram.org/bot)<YOUR_TOKEN>/setWebhook?url=<YOUR_WORKER_URL>
-    ```
-    *将 `<YOUR_TOKEN>` 替换为机器人 Token，`<YOUR_WORKER_URL>` 替换为 Worker 的完整域名或者你绑定的自定义的域名 (如 `https://xxx.workers.dev`)。*
-    
- *举例：https://api.telegram.org/bot1234:HUSH2GW/setWebhook?url=https://1234.workers.dev* `<YOUR_TOKEN>前面的bot别删了`
+确认返回 `ok=true`。用普通账号发 `/start`，在 Telegram 内完成验证，再用管理员账号私聊 `/security`。升级无需删除旧 Webhook 或清空 KV。
 
-如果返回 `{"ok":true, "result":true, "description":"Webhook was set"}`，即表示部署成功！
+### 防护和审核
+
+- 默认严格模式。明确广告、已确认模板及自定义强制词会静默封禁并清除验证。可疑消息暂存 7 天，管理员通过 `/review` 处理。放行仅投递文字、说明和链接快照。普通文字按审核过的快照发送，媒体沿用原转发流程。
+- 验证前暂存最多 10 条文字，6 分钟过期。验证失败后需重发。连续失败 3 次限制 15 分钟，24 小时窗口内达到 6 次限制一天。新用户默认只能发文字，管理员成功回复后可发媒体。图片、视频和二维码未做像素级识别，检测范围为说明、文件名和链接等字段。
+- 宽松、标准、严格的基础送审分数依次为 70、50、30。已回复用户通常提高 20 分。极严模式仅白名单直达。`/threshold 35` 设置自定义阈值。5 分钟内自动封禁不同账号达到 `RAID_LIMIT`（默认 20）时进入极严模式 30 分钟。配置过 `ADMIN_IDS` 的管理员可收到通知。
+- `/addword 高价收币+秒结` 要求同时命中两个条件。`/addword re:^测试[甲乙]` 使用受限正则，支持字母、数字、汉字、点、锚点、字符组和分支。`/delword` 后跟原规则删除。自定义规则可能误封，先用测试账号确认。`/unban 用户ID` 解除封禁。误标模板还需从模板库删除。
+- 话题面板标记最近消息会封禁用户。近 24 小时内有足够长的文字指纹时还会记住模板。`/trust 用户ID` 跳过验证和内容检查，`/untrust 用户ID` 取消。旧白名单用户首次联系时补入列表。
+- 绑定 Workers AI 为 `AI` 后可在安全中心主动开启，默认关闭。可用 `AI_MODEL` 指定兼容模型。启用后未直接拦截的新用户文本和部分风险文本会发送至模型，最多 1500 字符，AI 可疑或出错时送人工审核。注意隐私和调用费用。
+- 封禁日志保留 30 天，统计按 UTC 日计算。KV 为最终一致存储，高并发下计数、验证和去重可能延迟或重复。请监控 KV 读写、列表和子请求额度。单元测试使用 Node.js 22.12+ 运行 `node --test security.test.mjs`。
 
 ---
 
@@ -176,14 +168,12 @@ A: 请检查 Webhook 是否正确设置。必须确保 Telegram 允许发送 `ca
 A: 请确保：1. 群组 ID 正确（-100开头）；2. 群组已开启 Topics 功能；3. 机器人是群管理员且拥有 "Manage Topics" 权限。
 
 **Q3: 为什么人机验证能通过收不到转发的消息？**
-A: 请仔细检查所有变量名称和id是否准确，删除webhook再重新激活。
- `(https://api.telegram.org/bot)<YOUR_TOKEN>/deleteWebhook?drop_pending_updates=true` 
-  
+A: 请检查 `/review`、黑名单、用户媒体权限和 Worker 日志，再确认变量及 Webhook 密钥一致。
   如果依然无法正常转发消息，尝试完成所有步骤后，最后再添加bot的管理员权限。
-  
+
 **Q4: 为什么webhook设置失败？**
 A: 如果你设置了自定义域名不成功，Webhook 改回 workers.dev 域名再尝试。这种情况是你域名解析失败或者网络环境阻断造成的
- 
+
 ---
 
 ## 🔒 安全说明

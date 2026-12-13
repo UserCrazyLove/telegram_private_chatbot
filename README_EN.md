@@ -1,4 +1,4 @@
-# 🛡️ TeleGuard (v4.0)
+# Telegram Private Chatbot (v6.0)
 
 [![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jikssha/telegram_private_chatbot)
 ![GitHub stars](https://img.shields.io/github/stars/jikssha/telegram_private_chatbot?style=social)
@@ -7,7 +7,7 @@
 
 [🇺🇸 English](README_EN.md) | [🇨🇳 简体中文](README.md)
 
-**Telegram Private Chatbot** is a high-performance, two-way private messaging bot based on **Cloudflare Workers**. It is designed to solve the problem of spam harassment on Telegram, featuring a zero-latency local CAPTCHA verification system, a powerful set of administrator commands, and a seamless message forwarding experience.
+Cloudflare Workers bot with Turnstile, topic routing and spam moderation. Upgrading requires a new `WEBHOOK_SECRET` and webhook registration. Existing trusted users, bans and topics are retained. Other users verify again.
 
 Deploy a free, enterprise-grade customer service system utilizing Cloudflare's powerful edge computing network without purchasing any servers.
 
@@ -32,8 +32,8 @@ Version 4.0 removes all unstable external API dependencies, focusing on **extrem
 
 | Feature | Description |
 | :--- | :--- |
-| **⚡ Zero-Latency Verification** | Uses a **local curated trivia database**. Verifies instantly, completely eliminating network timeouts and API errors with a 100% success rate. |
-| **🛡️ Smart Anti-Spam** | **Short ID mechanism** fixes the Telegram button click failure bug. Provides a **30-day disturbance-free period** after verification, balancing security and user experience. |
+| **Verification** | Turnstile Mini App by default, optional two-step local challenge. Verification lasts 30 days. |
+| **Anti-spam** | Private `/security` console, automatic bans and review queue. |
 | **💬 Topic Group Management** | Utilizes **Telegram Forum Topics** to automatically create a separate topic for each private chat user, isolating messages for organized management. |
 | **👮 Invisible Command System** | Automatically **intercepts** commands starting with `/` sent by users to prevent harassment. Admin commands are only effective within the administrator group. |
 | **🔒 Permission Control** | Powerful command set: Supports **Ban (/ban)**, **Unban (/unban)**, **Close Ticket (/close)**, and **Trust (/trust)** operations. |
@@ -111,15 +111,21 @@ If you don't want to link GitHub, you can copy the code directly.
 
 ### Final Step: Activate Webhook (Crucial)
 
-Regardless of the deployment method, you must manually tell Telegram your Worker address. Visit the following URL in your browser **strictly in order**:
+Keep `TOPIC_MAP`, `BOT_TOKEN` and `SUPERGROUP_ID`. Set a random `WEBHOOK_SECRET` secret, e.g. 32 random bytes encoded as hex. Set `PUBLIC_ORIGIN` to the HTTPS origin without a trailing slash. Register that hostname in Turnstile and set `TURNSTILE_SITE_KEY` and secret `TURNSTILE_SECRET`. The bot opens `/verify` in a Telegram Mini App. For local mode explicitly set `VERIFY_MODE=local` before first setup. Saved console settings override defaults.
 
- **Set New Webhook**:
-    ```
-    [https://api.telegram.org/bot](https://api.telegram.org/bot)<YOUR_TOKEN>/setWebhook?url=<YOUR_WORKER_URL>
-    ```
-    *Replace `<YOUR_TOKEN>` with your bot token, and `<YOUR_WORKER_URL>` with your Worker's full domain or custom domain (e.g., `https://xxx.workers.dev`).*
+Deploy, then set the same `PUBLIC_ORIGIN`, `WEBHOOK_SECRET` and `BOT_TOKEN` environment variables in your local PowerShell session and run the command below. Check for `ok=true`.
+```powershell
+$body = @{
+    url = $env:PUBLIC_ORIGIN
+    secret_token = $env:WEBHOOK_SECRET
+    allowed_updates = @('message','callback_query')
+} | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$($env:BOT_TOKEN)/setWebhook" -ContentType 'application/json' -Body $body
+```
 
-If it returns `{"ok":true, "result":true, "description":"Webhook was set"}`, the deployment is successful!
+Use `/security` in admin private chat. Configure `ADMIN_IDS` as comma-separated numeric IDs for emergency alerts. Default strict mode holds suspicious messages for `/review` for seven days. Approval sends text snapshots only. `/wordlist`, `/addword`, `/delword`, `/banlog`, `/unban ID`, `/trust ID` and `/untrust ID` manage rules and access. Trust bypasses screening. Remove incorrectly learned templates separately. Ban logs expire after 30 days.
+
+New users can send media after an admin replies. Only captions and metadata are screened, without OCR or QR decoding. Optional Workers AI binding `AI` is disabled by default. Enabling it shares up to 1500 characters of eligible messages with the model and may incur charges. KV is eventually consistent, so counts and duplicate suppression are best effort. Monitor usage. Run `node --test security.test.mjs` on Node 22.12+.
 
 ---
 
@@ -138,12 +144,7 @@ A: Please ensure: 1. Group ID is correct (starts with -100); 2. Topics are enabl
 > [!IMPORTANT]
 > Please keep your Bot API Token and Secret Token safe, as this information is critical to the security of your service.
 
-> [!WARNING]
-> Do not change the configured Secret Token arbitrarily! After changing it, all registered bots will fail to work because they cannot match the original token. If you need to change it, all bots must be re-registered.
-
-- Choose a secure and memorable Secret Token during initial setup.
-- Avoid using simple or common prefixes.
-- Do not share sensitive information with others.
+When rotating `WEBHOOK_SECRET`, repeat the registration step with the same new value.
 
 ---
 
