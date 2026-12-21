@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README_EN.md) · [部署](#部署到-cloudflare) · [管理员指令](#管理员指令) · [常见问题](#常见问题)
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/) [![Telegram Bot API](https://img.shields.io/badge/Telegram-Bot%20API-26A5E4?logo=telegram&logoColor=white)](https://core.telegram.org/bots/api)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE) [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/) [![Telegram Bot API](https://img.shields.io/badge/Telegram-Bot%20API-26A5E4?logo=telegram&logoColor=white)](https://core.telegram.org/bots/api)
 
 让访客通过 Telegram 机器人联系你。每位访客在管理群中拥有独立话题，你在话题里回复，机器人就把消息送回对方的私聊。访客无需加入管理群，你也无需公开个人账号。
 
@@ -150,4 +150,8 @@ Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$token/setWebho
 
 [worker.js](worker.js) 包含 Worker、验证页和 Durable Object。[security.test.mjs](security.test.mjs) 使用模拟的 Telegram、Turnstile 和存储服务，可在本地运行 `node --test security.test.mjs`，无需真实令牌。
 
-采用 [MIT 许可证](LICENSE)，保留原作者版权声明 `Copyright (c) 2025 Vaghr`。查看[本仓库的更新记录](https://github.com/UserCrazyLove/telegram_private_chatbot/commits/main/)。
+本版本中由 UserCrazyLove 持有版权的代码和文档采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)。这是一份源码可用许可证。第 2 条将 Anthropic、其关联方及条款中定义的其他主体排除在授权范围之外，并要求下游分发时保留这一限制。
+
+[上游项目](https://github.com/jikssha/telegram_private_chatbot)的原有代码和文档继续适用 [MIT 许可证](LICENSES/MIT.txt)，保留 `Copyright (c) 2025 Vaghr` 和完整许可声明。此次变更不影响[此前版本](https://github.com/UserCrazyLove/telegram_private_chatbot/tree/c2738f39ba9af5b2a83e1a5872b79046b26ac878)已授予的 MIT 权利。
+
+查看[本仓库的更新记录](https://github.com/UserCrazyLove/telegram_private_chatbot/commits/main/)。

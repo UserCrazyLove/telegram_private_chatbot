@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English** · [Deploy](#deploy-to-cloudflare) · [Admin commands](#admin-commands) · [Troubleshooting](#troubleshooting)
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/) [![Telegram Bot API](https://img.shields.io/badge/Telegram-Bot%20API-26A5E4?logo=telegram&logoColor=white)](https://core.telegram.org/bots/api)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE) [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/) [![Telegram Bot API](https://img.shields.io/badge/Telegram-Bot%20API-26A5E4?logo=telegram&logoColor=white)](https://core.telegram.org/bots/api)
 
 Receive private messages through a Telegram bot. Each visitor gets a separate topic in a private admin group. Reply in the topic and the bot delivers your message to the visitor’s private chat. Visitors can reach you without joining the group or knowing your personal account.
 
@@ -150,4 +150,8 @@ Send a regular message to reply to the visitor. Use `/menu` for topic controls, 
 
 [worker.js](worker.js) contains the Worker, verification page and Durable Object. Run `node --test security.test.mjs` to execute the [mocked tests](security.test.mjs) locally without live credentials.
 
-Distributed under the [MIT License](LICENSE). The original copyright notice is preserved, `Copyright (c) 2025 Vaghr`. See this repository’s [commit history](https://github.com/UserCrazyLove/telegram_private_chatbot/commits/main/).
+The code and documentation in this version for which UserCrazyLove holds copyright are available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). This is a source-available license. Section 2 excludes Anthropic, its affiliates and other defined parties from the license grant and requires downstream distributors to preserve that exclusion.
+
+Original code and documentation from the [upstream project](https://github.com/jikssha/telegram_private_chatbot) remain under the [MIT License](LICENSES/MIT.txt), including the full permission notice and `Copyright (c) 2025 Vaghr`. This change preserves rights already granted under MIT for [earlier versions](https://github.com/UserCrazyLove/telegram_private_chatbot/tree/c2738f39ba9af5b2a83e1a5872b79046b26ac878).
+
+See this repository’s [commit history](https://github.com/UserCrazyLove/telegram_private_chatbot/commits/main/).
