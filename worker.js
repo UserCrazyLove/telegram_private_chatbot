@@ -237,7 +237,7 @@ async function probeForumThread(env, expectedThreadId, { userId, reason, doubleC
     return second;
 }
 
-async function resetUserVerificationAndRequireReverify(env, { userId, userKey, oldThreadId, pendingMsgId, reason }) {
+async function resetUserVerificationAndRequireReverify(env, { userId, userKey, oldThreadId, pending, reason }) {
     // 清理旧映射与验证状态：用户需要重新做人机验证
     await env.TOPIC_MAP.delete(`verified:${userId}`);
     await clearAccess(env,userId);
@@ -257,11 +257,11 @@ async function resetUserVerificationAndRequireReverify(env, { userId, userKey, o
     Logger.info('verification_reset_due_to_topic_loss', {
         userId,
         oldThreadId,
-        pendingMsgId,
+        pendingMsgId: pending?.message_id,
         reason
     });
 
-    await sendVerificationChallenge(userId, env, pendingMsgId || null);
+    await sendVerificationChallenge(userId, env, pending);
 }
 
 function parseAdminIdAllowlist(env) {
@@ -519,21 +519,21 @@ async function performAdminAction(action, userId, threadId, env) {
     const key = `user:${userId}`;
 
     switch (action) {
-        case "close": {
-            const rec = await safeGetJSON(env, key, null);
-            if (!rec) return { ok: false, toast: "找不到该用户记录" };
-            rec.closed = true;
-            await env.TOPIC_MAP.put(key, JSON.stringify(rec));
-            await tgCall(env, "closeForumTopic", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId });
-            return { ok: true, toast: "已关闭对话", text: "🚫 **对话已强制关闭**" };
-        }
+        case "close":
         case "open": {
             const rec = await safeGetJSON(env, key, null);
-            if (!rec) return { ok: false, toast: "找不到该用户记录" };
-            rec.closed = false;
+            if (!rec || Number(rec.thread_id)!==Number(threadId)) return { ok:false, toast:"话题已失效，请刷新" };
+            const closed = action === "close";
+            const result = await tgCall(env, closed ? "closeForumTopic" : "reopenForumTopic", {
+                chat_id: env.SUPERGROUP_ID, message_thread_id: threadId
+            });
+            if (!result.ok && !normalizeTgDescription(result.description).includes("topic_not_modified")) {
+                return { ok:false, toast:closed ? "关闭对话失败" : "恢复对话失败" };
+            }
+            rec.closed = closed;
             await env.TOPIC_MAP.put(key, JSON.stringify(rec));
-            await tgCall(env, "reopenForumTopic", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId });
-            return { ok: true, toast: "已恢复对话", text: "✅ **对话已恢复**" };
+            return closed ? { ok:true, toast:"已关闭对话", text:"🚫 **对话已强制关闭**" }
+                          : { ok:true, toast:"已恢复对话", text:"✅ **对话已恢复**" };
         }
         case "spam": {
             const hash = await env.TOPIC_MAP.get(`last6:${userId}`);
@@ -548,6 +548,7 @@ async function performAdminAction(action, userId, threadId, env) {
             await env.TOPIC_MAP.delete(`banned:${userId}`);
             return { ok: true, toast: "已解封该用户", text: "✅ **用户已解封**" };
         case "trust":
+            if (await env.TOPIC_MAP.get(`banned:${userId}`)) return { ok:false, toast:"用户已封禁，请先解封再设置信任" };
             await env.TOPIC_MAP.delete(`gate:${userId}`);
             await env.TOPIC_MAP.put(`white6:${userId}`,"1");
             await env.TOPIC_MAP.put(`verified:${userId}`, "trusted");
@@ -583,8 +584,7 @@ async function sendHelpCard(env, threadId) {
     }, threadId));
 }
 
-// 面板按钮回调：必须同时满足「点击者是管理员」与「按钮所属话题匹配」
-// 面板按钮回调：必须同时满足「点击者是管理员」与「按钮所属话题匹配」
+// 面板操作必须来自管理员自己的私聊，或管理群中仍属于该用户的话题。
 async function handleAdminCallback(query, env) {
     const parts = (query.data || "").split(":");
     if (parts.length !== 3) return;
@@ -594,35 +594,22 @@ async function handleAdminCallback(query, env) {
     if (!action || !Number.isFinite(userId)) return;
 
     const clickerId = query.from?.id;
-    if (!clickerId || !(await isAdminUser(env, clickerId))) {
-        await tgCall(env, "answerCallbackQuery", {
-            callback_query_id: query.id,
-            text: "❌ 仅管理员可操作",
-            show_alert: true
+    const chat = query.message?.chat;
+    const isPrivateConsole = chat?.type === 'private';
+    const authorized = isPrivateConsole
+        ? await isPrivateAdminCallback(query,env)
+        : String(chat?.id)===env.SUPERGROUP_ID && clickerId && await isAdminUser(env,clickerId);
+    if (!authorized) {
+        return tgCall(env,"answerCallbackQuery",{callback_query_id:query.id,text:"❌ 仅管理员可操作",show_alert:true});
+    }
+
+    const rec = await safeGetJSON(env,`user:${userId}`,null);
+    const threadId = isPrivateConsole ? rec?.thread_id : query.message.message_thread_id;
+    const mappedUser = threadId && await env.TOPIC_MAP.get(`thread:${threadId}`);
+    if (!threadId || Number(rec?.thread_id)!==Number(threadId) || (mappedUser && Number(mappedUser)!==userId)) {
+        return tgCall(env,"answerCallbackQuery",{
+            callback_query_id:query.id, text:"❌ 面板已过期，请发送 /menu 刷新", show_alert:true
         });
-        return;
-    }
-
-    // 群话题里点按钮 -> 用消息自带的 thread_id；私聊控制台里点 -> 从用户记录反查
-    const msgThreadId = query.message?.message_thread_id;
-    const isPrivateConsole = !msgThreadId;
-    let threadId = msgThreadId;
-    if (!threadId) {
-        const rec = await safeGetJSON(env, `user:${userId}`, null);
-        threadId = rec?.thread_id;
-    }
-
-    // 防跨话题误操作：面板里的 userId 必须与话题映射一致
-    if (msgThreadId) {
-        const mappedUser = await env.TOPIC_MAP.get(`thread:${msgThreadId}`);
-        if (mappedUser && Number(mappedUser) !== userId) {
-            await tgCall(env, "answerCallbackQuery", {
-                callback_query_id: query.id,
-                text: "❌ 面板已过期，请发送 /menu 刷新",
-                show_alert: true
-            });
-            return;
-        }
     }
 
     if (action === "refresh") {
@@ -647,7 +634,7 @@ async function handleAdminCallback(query, env) {
             parse_mode: "Markdown",
             disable_notification: true
         };
-        await tgCall(env, "sendMessage", isPrivateConsole ? body : withMessageThreadId(body, msgThreadId));
+        await tgCall(env, "sendMessage", isPrivateConsole ? body : withMessageThreadId(body, threadId));
 
         if (isPrivateConsole) await refreshConsoleDetail(query, env, userId, threadId);
         else await refreshPanelMessage(query, env, userId, threadId);
@@ -803,9 +790,13 @@ async function refreshConsoleDetail(query, env, userId, threadId) {
     await editConsoleMessage(query, env, await buildConsoleDetail(env, userId, threadId));
 }
 
+function isPrivateAdminCallback(query,env) {
+    const chat=query.message?.chat;
+    return chat?.type==='private' && chat.id===query.from?.id && isAdminPrivateChat(query,env);
+}
+
 async function handleConsoleCallback(query, env) {
-    const clickerId = query.from?.id;
-    if (!clickerId || !(await isAdminUser(env, clickerId))) {
+    if (!await isPrivateAdminCallback(query,env)) {
         await tgCall(env, "answerCallbackQuery", {
             callback_query_id: query.id,
             text: "❌ 仅管理员可操作",
@@ -969,8 +960,6 @@ export default {
     const msg = update.message;
     if (!msg) return new Response("OK");
 
-    ctx.waitUntil(flushExpiredMediaGroups(normalizedEnv, Date.now()));
-
     if (msg.chat && msg.chat.type === "private") {
       try {
         await handlePrivateMessage(msg, normalizedEnv, ctx);
@@ -1042,11 +1031,13 @@ async function handlePrivateMessage(msg, env, ctx) {
   return moderate(msg,env,ctx,verified==='trusted');
 }
 
-async function forwardToTopic(msg, userId, key, env, ctx) {
+async function forwardToTopic(msg, userId, key, env, ctx, {hash, reviewed=false}={}) {
+    // 审核放行失败时保留原审核记录，避免同一条消息也进入验证暂存队列。
+    const pending = !reviewed && msg.text ? msg : null;
     // 并发兜底：如果已被标记为需要重新验证，直接发起验证并暂停转发/建话题
     const needsVerify = await env.TOPIC_MAP.get(`needs_verify:${userId}`);
     if (needsVerify) {
-        await sendVerificationChallenge(userId, env, msg.message_id || null);
+        await sendVerificationChallenge(userId, env, pending);
         return;
     }
 
@@ -1081,6 +1072,7 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
     // 补建 thread->user 映射（兼容旧数据）
     if (rec && rec.thread_id) {
         const mappedUser = await env.TOPIC_MAP.get(`thread:${rec.thread_id}`);
+        if (mappedUser && Number(mappedUser)!==Number(userId)) throw new Error("话题用户映射冲突，已停止投递");
         if (!mappedUser) {
             await env.TOPIC_MAP.put(`thread:${rec.thread_id}`, String(userId));
         }
@@ -1108,7 +1100,7 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
                         userId,
                         userKey: key,
                         oldThreadId: rec.thread_id,
-                        pendingMsgId: msg.message_id,
+                        pending,
                         reason: `health_check:${probe.status}`
                     });
                     return;
@@ -1139,7 +1131,7 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
 
     if (msg.media_group_id) {
         await handleMediaGroup(msg, env, ctx, {
-            direction: "p2t",
+            direction: "p2t", hash,
             targetChat: env.SUPERGROUP_ID,
             threadId: rec.thread_id
         });
@@ -1181,7 +1173,7 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
             userId,
             userKey: key,
             oldThreadId: rec.thread_id,
-            pendingMsgId: msg.message_id,
+            pending,
             reason: "forward_redirected_to_general"
         });
         return;
@@ -1213,7 +1205,7 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
                 userId,
                 userKey: key,
                 oldThreadId: rec.thread_id,
-                pendingMsgId: msg.message_id,
+                pending,
                 reason: `forward_missing_thread_id:${probe.status}`
             });
             return;
@@ -1234,7 +1226,7 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
                 userId,
                 userKey: key,
                 oldThreadId: rec.thread_id,
-                pendingMsgId: msg.message_id,
+                pending,
                 reason: "forward_failed_topic_missing"
             });
             return;
@@ -1245,14 +1237,27 @@ async function forwardToTopic(msg, userId, key, env, ctx) {
 
         if (msg.text) throw new Error("文字投递失败");
         // 如果forwardMessage失败，尝试使用copyMessage作为降级方案
-        await tgCall(env, "copyMessage", {
+        const copy = await tgCall(env, "copyMessage", {
             chat_id: env.SUPERGROUP_ID,
             from_chat_id: userId,
             message_id: msg.message_id,
             message_thread_id: rec.thread_id
         });
+        if (!copy.ok) throw new Error("媒体投递失败");
     }
-    return res.ok;
+    await rememberDeliveredTemplate(env,userId,hash);
+    return true;
+}
+
+// 只有已送达的消息才能成为面板中的“最近消息”。索引写入失败不能导致重复放行。
+async function rememberDeliveredTemplate(env,userId,hash) {
+    try {
+        const lastKey='last6:'+userId;
+        if (hash) await env.TOPIC_MAP.put(lastKey,hash,ttl(86400));
+        else if (await env.TOPIC_MAP.get(lastKey)) await env.TOPIC_MAP.delete(lastKey);
+    } catch (e) {
+        Logger.warn('last_template_update_failed',{userId,error:String(e)});
+    }
 }
 
 async function handleAdminReply(msg, env, ctx) {
@@ -1292,6 +1297,12 @@ async function handleAdminReply(msg, env, ctx) {
   let userId = null;
   const mappedUser = await env.TOPIC_MAP.get(`thread:${threadId}`);
   if (mappedUser) {
+      const rec=await safeGetJSON(env,`user:${mappedUser}`,null);
+      if (Number(rec?.thread_id)!==Number(threadId)) {
+          return tgCall(env,"sendMessage",withMessageThreadId({
+              chat_id:env.SUPERGROUP_ID, text:"⚠️ 话题映射已失效，操作已取消。请在私聊中发送 /menu 查看当前话题。"
+          },threadId));
+      }
       userId = Number(mappedUser);
   } else {
       const allKeys = await getAllKeys(env, "user:");
@@ -1331,6 +1342,9 @@ async function handleAdminReply(msg, env, ctx) {
   }
   const result = await tgCall(env, "copyMessage", { chat_id: userId, from_chat_id: env.SUPERGROUP_ID, message_id: msg.message_id });
   if (result.ok) await unlockMedia(env,userId);
+  else await tgCall(env,"sendMessage",withMessageThreadId({
+      chat_id:env.SUPERGROUP_ID, text:"⚠️ 回复发送失败，请稍后重试。"
+  },threadId));
 }
 async function unlockMedia(env,id) {
     if (!await env.TOPIC_MAP.get(`reply6:${id}`)) await env.TOPIC_MAP.put(`reply6:${id}`,'1');
@@ -1691,9 +1705,10 @@ async function tgCall(env, method, body, timeout = CONFIG.API_TIMEOUT_MS) {
   }
 }
 
-async function handleMediaGroup(msg, env, ctx, { direction, targetChat, threadId }) {
-    const groupId = msg.media_group_id;
-    const key = `mg:${direction}:${groupId}`;
+async function handleMediaGroup(msg, env, ctx, { direction, targetChat, threadId, hash }) {
+    const userId = direction === "p2t" ? msg.chat.id : targetChat;
+    const topicId = direction === "p2t" ? threadId : msg.message_thread_id;
+    const key = `mg:${direction}:${userId}:${topicId}:${msg.media_group_id}`;
     const item = extractMedia(msg);
     if (!item) {
         const copied = await tgCall(env, "copyMessage", withMessageThreadId({
@@ -1702,14 +1717,15 @@ async function handleMediaGroup(msg, env, ctx, { direction, targetChat, threadId
             message_id: msg.message_id
         }, threadId));
         if (copied.ok && direction === "t2p") await unlockMedia(env,targetChat);
+        if (copied.ok && direction === "p2t") await rememberDeliveredTemplate(env,userId,hash);
         return;
     }
-    let rec = await safeGetJSON(env, key, null);
-    if (!rec) rec = { direction, targetChat, threadId: (threadId === null ? undefined : threadId), items: [], last_ts: Date.now() };
-    rec.items.push({ ...item, msg_id: msg.message_id });
-    rec.last_ts = Date.now();
-    await env.TOPIC_MAP.put(key, JSON.stringify(rec), { expirationTtl: CONFIG.MEDIA_GROUP_EXPIRE_SECONDS });
-    ctx.waitUntil(delaySend(env, key, rec.last_ts));
+    const revision=secureRandomId();
+    const added=await mediaGroupRequest(env,key,{
+        revision, info:{direction,userId,topicId,targetChat,threadId},
+        item:{...item,hash,msg_id:msg.message_id}
+    });
+    if (added) ctx.waitUntil(delaySend(env,key,revision));
 }
 
 // 【修复 #15, #19】改进的媒体提取（支持更多类型，不修改原数组）
@@ -1764,83 +1780,94 @@ function extractMedia(msg) {
     return null;
 }
 
-// 【修复 #21】实现媒体组清理
-async function flushExpiredMediaGroups(env, now) {
-    try {
-        const prefix = "mg:";
-        const allKeys = await getAllKeys(env, prefix);
-        let deletedCount = 0;
+// 相册各项通常同时到达。每个相册使用独立的 Durable Object，避免并发覆盖和 KV 同键写入限速。
+function mediaGroupRequest(env,key,change) {
+    if (env.ACCESS_STATE) return accessRequest(env.ACCESS_STATE,key,{op:'album',key,value:change});
+    return updateMediaGroup(env.TOPIC_MAP,key,change);
+}
 
-        for (const { name } of allKeys) {
-            const rec = await safeGetJSON(env, name, null);
-            if (rec && rec.last_ts && (now - rec.last_ts > 300000)) { // 超过 5 分钟
-                await env.TOPIC_MAP.delete(name);
-                deletedCount++;
-            }
-        }
-
-        if (deletedCount > 0) {
-            Logger.info('media_groups_cleaned', { deletedCount });
-        }
-    } catch (e) {
-        Logger.error('media_group_cleanup_failed', e);
+async function updateMediaGroup(store,key,{revision,info,item}) {
+    const rec=JSON.parse(await store.get(key) || 'null');
+    if (!item) {
+        // 只有最后一次追加对应的延迟任务可以取走相册。
+        if (rec?.revision!==revision) return null;
+        await store.delete(key);
+        return rec;
     }
+    const items=rec?.items || [];
+    if (items.some(it=>it.msg_id===item.msg_id)) return false;
+    items.push(item);
+    const data=JSON.stringify({...info,items,revision});
+    const seconds=CONFIG.MEDIA_GROUP_EXPIRE_SECONDS;
+    if (typeof store.setAlarm==='function') {
+        await store.put(key,data);
+        await store.setAlarm(Date.now()+seconds*1000);
+    } else {
+        await store.put(key,data,ttl(seconds));
+    }
+    return true;
 }
 
 // 【修复 #12, #28】改进媒体组延迟发送
-async function delaySend(env, key, ts) {
+async function delaySend(env, key, revision) {
     await new Promise(r => setTimeout(r, CONFIG.MEDIA_GROUP_DELAY_MS));
 
-    const rec = await safeGetJSON(env, key, null);
+    const rec=await mediaGroupRequest(env,key,{revision});
+    if (!rec) return;
+    // 相册合并期间可能已封禁、重置验证或更换话题。
+    const topic=await safeGetJSON(env,'user:'+rec.userId,null);
+    const mapped=await env.TOPIC_MAP.get('thread:'+rec.topicId);
+    if (Number(topic?.thread_id)!==Number(rec.topicId) || (mapped && Number(mapped)!==Number(rec.userId)) ||
+        (rec.direction==='p2t' && (topic.closed || await env.TOPIC_MAP.get('banned:'+rec.userId) ||
+            !verifiedV6(await env.TOPIC_MAP.get('verified:'+rec.userId))))) {
+        return;
+    }
+    // 验证媒体数组
+    if (!rec.items || rec.items.length === 0) {
+        Logger.warn('media_group_empty', { key });
+        return;
+    }
 
-    if (rec && rec.last_ts === ts) {
-        // 验证媒体数组
-        if (!rec.items || rec.items.length === 0) {
-            Logger.warn('media_group_empty', { key });
-            await env.TOPIC_MAP.delete(key);
-            return;
+    rec.items.sort((a,b)=>a.msg_id-b.msg_id);
+    const media = rec.items.map(it => {
+        if (!it.type || !it.id) {
+            Logger.warn('media_group_invalid_item', { key, item: it });
+            return null;
         }
+        // 【修复 #28】限制 caption 长度
+        const caption = (it.cap || "").substring(0, 1024);
+        return {
+            type: it.type,
+            media: it.id,
+            caption
+        };
+    }).filter(Boolean);  // 过滤掉无效项
 
-        const media = rec.items.map((it, i) => {
-            if (!it.type || !it.id) {
-                Logger.warn('media_group_invalid_item', { key, item: it });
-                return null;
+    if (media.length > 0) {
+        try {
+            // sendMediaGroup 仅接受 2 至 10 项，过滤后可能只剩一项。
+            const {type,media:fileId,caption}=media[0];
+            const method=media.length===1 ? 'send'+type[0].toUpperCase()+type.slice(1) : 'sendMediaGroup';
+            const payload=media.length===1 ? {[type]:fileId,caption} : {media};
+            const result=await tgCall(env,method,withMessageThreadId({chat_id:rec.targetChat,...payload},rec.threadId));
+
+            if (!result.ok) {
+                Logger.error('media_group_send_failed', result.description, {
+                    key,
+                    mediaCount: media.length
+                });
+            } else {
+                if (rec.direction === "t2p") await unlockMedia(env,rec.targetChat);
+                else await rememberDeliveredTemplate(env,rec.userId,rec.items.findLast(it=>it.hash)?.hash);
+                Logger.info('media_group_sent', {
+                    key,
+                    mediaCount: media.length,
+                    targetChat: rec.targetChat
+                });
             }
-            // 【修复 #28】限制 caption 长度
-            const caption = i === 0 ? (it.cap || "").substring(0, 1024) : "";
-            return { 
-                type: it.type,
-                media: it.id,
-                caption
-            };
-        }).filter(Boolean);  // 过滤掉无效项
-
-        if (media.length > 0) {
-            try {
-                const result = await tgCall(env, "sendMediaGroup", withMessageThreadId({
-                    chat_id: rec.targetChat,
-                    media
-                }, rec.threadId));
-
-                if (!result.ok) {
-                    Logger.error('media_group_send_failed', result.description, {
-                        key,
-                        mediaCount: media.length
-                    });
-                } else {
-                    if (rec.direction === "t2p") await unlockMedia(env,rec.targetChat);
-                    Logger.info('media_group_sent', {
-                        key,
-                        mediaCount: media.length,
-                        targetChat: rec.targetChat
-                    });
-                }
-            } catch (e) {
-                Logger.error('media_group_send_exception', e, { key });
-            }
+        } catch (e) {
+            Logger.error('media_group_send_exception', e, { key });
         }
-
-        await env.TOPIC_MAP.delete(key);
     }
 }
 
@@ -1946,6 +1973,9 @@ async function localAnswer(query, env, ctx) {
     const valid = gate?.tokens.includes(token) && query.message?.chat.id === id;
     await tgCall(env, 'answerCallbackQuery', { callback_query_id: query.id, text: valid ? '已提交' : '验证已过期，请发送 /start' });
     if (!valid) return;
+    // 等待 Telegram 应答期间管理员可能已重置验证，或用户已进入下一轮。
+    const current=await currentGate(env,id,true);
+    if (current?.nonce!==gate.nonce || !current.tokens.includes(token)) return;
     if (gate.answer !== token) {
         await env.TOPIC_MAP.delete(`gate:${id}`);
         await failedGate(env, id);
@@ -1997,6 +2027,7 @@ hint.textContent=await r.text();if(r.ok)setTimeout(()=>app.close(),800);
     const result = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
         method: 'POST', body: new URLSearchParams({ secret: env.TURNSTILE_SECRET, response: body.token })
     }).then(r => r.json());
+    if ((await currentGate(env,id,false))?.nonce!==nonce) return denied();
     if (!result.success || result.hostname !== url.hostname || result.action !== 'verify' || result.cdata !== nonce) {
         await failedGate(env, id);
         return denied();
@@ -2025,10 +2056,18 @@ async function protection(env) {
 }
 const clean = text => text.normalize('NFKC').toLowerCase().replace(/\p{Cf}/gu,'');
 const compact = text => clean(text).replace(/[^\p{L}\p{N}]/gu,'');
+function wordRuleParts(rule) {
+    const parts=rule.split('+').map(compact);
+    return parts.every(part=>part.length>=2) ? parts : null;
+}
 const address = /(?:https?:\/\/|tg:\/\/|www\.|(?:t|telegram)\.me\/)[^\s<>]+|@[a-z0-9_]{3,}|\b[a-z0-9-]+\.(?:com|net|org|xyz|io|cn|vip|cc|top)\b/gi;
 function content(msg) {
     return [msg.text, msg.caption, msg.document?.file_name, msg.audio?.title, msg.contact?.phone_number,
         ...(msg.entities || msg.caption_entities || []).map(x => x.url)].filter(Boolean).join('\n');
+}
+async function templateHash(norm) {
+    const template = compact(norm.replace(address,'').replace(/\d{5,}/g,''));
+    return template.length >= 6 ? hex(await crypto.subtle.digest('SHA-256',utf.encode(template))).slice(0,32) : null;
 }
 async function inspectAd(msg, cfg) {
     const raw = content(msg);
@@ -2039,7 +2078,9 @@ async function inspectAd(msg, cfg) {
     function hit(points, reason) { score += points; reasons.push(reason); }
     const groups = Object.keys(categories).filter(k => !cfg.disabled.includes(k) && categories[k].test(flat));
     if (groups.length) hit(40, groups.join('、'));
-    const custom = cfg.words.find(rule => rule.startsWith('re:') ? new RegExp(rule.slice(3),'iu').test(norm) : rule.split('+').every(part => flat.includes(compact(part))));
+    const custom = cfg.words.find(rule => rule.startsWith('re:')
+        ? new RegExp(rule.slice(3),'iu').test(norm)
+        : wordRuleParts(rule)?.every(part=>flat.includes(part)));
     if (custom) hit(100, '自定义 '+custom);
     const contacts = norm.match(address) || [];
     const hasLink = contacts.length || (msg.entities || msg.caption_entities || []).some(e => ['url','text_link','mention','text_mention','phone_number','email'].includes(e.type));
@@ -2055,8 +2096,7 @@ async function inspectAd(msg, cfg) {
     const report = /举报|收到广告|被骗|如何屏蔽|防骗|曝光/.test(flat);
     const definite = !!custom || (!report && (explicit || (groups.length && pitch && cfg.links && (hasLink || social))));
     if (definite) score = Math.max(score,100);
-    const template = compact(norm.replace(address,'').replace(/\d{5,}/g,''));
-    const hash = template.length >= 6 ? hex(await crypto.subtle.digest('SHA-256',utf.encode(template))).slice(0,32) : null;
+    const hash = await templateHash(norm);
     return { score, reasons, definite, hash, contact:!!(cfg.links && (hasLink || social)), raw };
 }
 
@@ -2090,7 +2130,7 @@ async function moderate(msg,env,ctx,trusted) {
     if (display && await kv.get('name6:'+id)!==display) {
         await kv.put('name6:'+id,display,ttl(2592000)).catch(()=>{});
     }
-    if (trusted) return forwardToTopic(msg,id,`user:${id}`,env,ctx);
+    if (trusted) return forwardToTopic(msg,id,`user:${id}`,env,ctx,{hash:await templateHash(clean(content(msg)))});
     const cfg = await protection(env);
     const known = !!await kv.get(`reply6:${id}`);
     const level = await kv.get('raid6') ? 3 : cfg.level;
@@ -2110,11 +2150,19 @@ async function moderate(msg,env,ctx,trusted) {
             }
             if (!seen.keys.some(k=>k.name===prefix+id)) await kv.put(prefix+id,'1',ttl(600));
             const repeated=`repeat6:${id}:${hash}:`;
-            if ((await kv.list({prefix:repeated,limit:2})).keys.length>=2 && !risk.definite) {
-                await blockUser(env,id,'重复刷屏 15 分钟',900);
-                return 'ban';
+            const recent=await kv.list({prefix:repeated,limit:2});
+            const current=repeated+msg.message_id;
+            if (!recent.keys.some(k=>k.name===current)) {
+                if (recent.keys.length>=2 && !risk.definite) {
+                    if (cfg.auto) {
+                        await blockUser(env,id,'重复刷屏 15 分钟',900);
+                        return 'ban';
+                    }
+                    risk.definite=true;
+                    reasons.push('重复刷屏');
+                }
+                await kv.put(current,'1',ttl(60));
             }
-            await kv.put(repeated+msg.message_id,'1',ttl(60));
         }
     }
     if (risk.definite && cfg.auto) {
@@ -2142,13 +2190,11 @@ async function moderate(msg,env,ctx,trusted) {
         await event(env,'review',id);
         return;
     }
-    await forwardToTopic(msg,id,`user:${id}`,env,ctx);
-    if (hash) await kv.put(`last6:${id}`,hash,ttl(86400));
-    else if (await kv.get(`last6:${id}`)) await kv.delete(`last6:${id}`);
+    return forwardToTopic(msg,id,`user:${id}`,env,ctx,{hash});
 }
 
 // 仅管理员私聊可进入。列表按页读取，避免一次扫描全部用户内容。
-async function security(env, admin, ctx, action='home', arg='', page=0) {
+async function security(env, admin, ctx, action='home', arg='', page=0, message) {
     const kv=env.TOPIC_MAP;
     const cfg=await protection(env);
     const rows=[];
@@ -2183,7 +2229,7 @@ async function security(env, admin, ctx, action='home', arg='', page=0) {
             try {
                 if (new RegExp(pattern,'iu').test('') || pattern.split('|').some(x=>compact(x).length<2)) return show('每个分支至少两个文字或数字。');
             } catch { return show('无效正则。'); }
-        } else if (arg.split('+').some(x=>compact(x).length<2)) return show('每个条件至少两个字。');
+        } else if (action==='addword' && !wordRuleParts(arg)) return show('每个条件至少包含两个文字或数字。');
         if (action==='addword' && cfg.words.length>=60) return show('词库已满，请先删除规则。');
         cfg.words=action==='addword'?[...new Set([...cfg.words,arg])]:cfg.words.filter(w=>w!==arg);
         return save();
@@ -2195,7 +2241,16 @@ async function security(env, admin, ctx, action='home', arg='', page=0) {
     }
     if (['trust','untrust','unban','reverify','ban'].includes(action) && /^\d{1,16}$/.test(arg)) {
         const result=await performAdminAction(action==='reverify'?'reset':action,arg,null,env);
-        return show(result.toast+' · '+contactLabel(await contactForAdmin(env,arg),arg));
+        if (action==='unban' && result.ok && message?.message_id && message.reply_markup?.inline_keyboard) {
+            const keyboard=message.reply_markup.inline_keyboard
+                .map(row=>row.filter(btn=>btn.callback_data!=='s:unban:'+arg))
+                .filter(row=>row.length);
+            ctx.waitUntil(tgCall(env,'editMessageReplyMarkup',{
+                chat_id:admin, message_id:message.message_id, reply_markup:{inline_keyboard:keyboard}
+            }).catch(e=>Logger.warn('unban_keyboard_refresh_failed',{error:String(e)})));
+        }
+        const hint=action==='unban' && result.ok ? '\n用户可发送 /start 重新验证。' : '';
+        return show(result.toast+' · '+contactLabel(await contactForAdmin(env,arg),arg)+hint);
     }
     if (action==='forget' && /^[a-f0-9]{32}$/.test(arg)) {
         await kv.delete('spam6:'+arg); return show('模板已删除，用户需单独解封。');
@@ -2215,9 +2270,11 @@ async function security(env, admin, ctx, action='home', arg='', page=0) {
             if (await kv.get('banned:'+id) || !verifiedV6(await kv.get('verified:'+id))) return show('用户已封禁或验证失效。');
             const text=content(msg);
             if (!text || text.length>4096) return show('无可放行文字或超长，请让用户重发。');
-            const sent=await forwardToTopic({chat:msg.chat,from:msg.from,text,message_id:msg.message_id},id,'user:'+id,env,ctx);
+            const sent=await forwardToTopic({chat:msg.chat,from:msg.from,text,message_id:msg.message_id},id,'user:'+id,env,ctx,{hash,reviewed:true})
+                .catch(e=>Logger.warn('review_delivery_failed',{id,error:String(e)}));
             if (!sent) return show('未成功投递，保留审核记录。');
         } else if (action!=='drop') {
+            if (action==='temp' && await kv.get('banned:'+id)) return show('用户已封禁，保留原封禁期限。');
             await blockUser(env,id,'人工审核 '+rec.reasons.join('、'),action==='temp'?86400:undefined);
             if (action==='mark' && hash) await kv.put('spam6:'+hash,String(id));
         }
@@ -2229,7 +2286,10 @@ async function security(env, admin, ctx, action='home', arg='', page=0) {
     if (Object.hasOwn(prefixes,action)) {
         const prefix=prefixes[action];
         const keys=await getAllKeys(env,prefix);
-        const lines=[`共 ${keys.length} 条，第 ${page+1} 页`];
+        const listName={blacklist:'黑名单',whitelist:'白名单'}[action];
+        const lines=[listName ? `${listName} · 第 ${page+1} 页` : `共 ${keys.length} 条，第 ${page+1} 页`];
+        const logUsers=new Map();
+        if (action==='banlog') lines.push('封禁日志保留 30 天，仅当前封禁的用户显示解封按钮。');
         for (const {name} of keys.slice(page*8,page*8+8)) {
             const key=name.slice(prefix.length);
             if (action==='review' || action==='banlog') {
@@ -2237,18 +2297,28 @@ async function security(env, admin, ctx, action='home', arg='', page=0) {
                 if (!r) continue;
                 if (action==='review') rows.push([b(`${contactLabel(contactName(r.msg.from,r.msg.chat.id) || await contactForAdmin(env,r.msg.chat.id),r.msg.chat.id,true)} · ${r.score} 分 · ${r.reasons[0] || '审核'}`,'item:'+key)]);
                 else {
-                    const display=await contactForAdmin(env,r.id);
-                    lines.push(new Date(r.now).toISOString()+' '+contactLabel(display,r.id)+' '+r.reason);
-                    rows.push([b('解封 '+contactLabel(display,r.id,true),'unban:'+r.id)]);
+                    const id=String(r.id);
+                    if (!logUsers.has(id)) {
+                        const display=await contactForAdmin(env,id);
+                        const banned=await kv.get('banned:'+id);
+                        logUsers.set(id,{display,banned});
+                        if (banned) rows.push([b('解封 '+contactLabel(display,id,true),'unban:'+id)]);
+                    }
+                    const {display,banned}=logUsers.get(id);
+                    lines.push(new Date(r.now).toISOString()+' '+contactLabel(display,id)+(banned?'':'（当前未封禁）')+' '+r.reason);
                 }
             } else if (action==='templates') {
                 const source=await kv.get(name);
                 rows.push([b('删除 '+key.slice(0,10)+' 来源 '+contactLabel(await contactForAdmin(env,source),source,true),'forget:'+key)]);
             } else {
+                // KV 列表可能仍包含已删除的键，按实际拦截时的状态复核。
+                if (action==='blacklist' && !await kv.get(name)) continue;
+                if (action==='whitelist' && await kv.get('verified:'+key)!=='trusted') continue;
                 const label=contactLabel(await contactForAdmin(env,key),key,true);
                 rows.push([action==='blacklist'?b('解封 '+label,'unban:'+key):b('取消信任 '+label,'untrust:'+key)]);
             }
         }
+        if (listName && !rows.length) lines.push('本页暂无用户。');
         if (page>0) rows.push([b('上一页',`${action}::${page-1}`)]);
         if (keys.length>(page+1)*8) rows.push([b('下一页',`${action}::${page+1}`)]);
         return show(lines.join('\n'));
@@ -2267,10 +2337,13 @@ async function security(env, admin, ctx, action='home', arg='', page=0) {
 }
 async function securityCallback(query,env,ctx) {
     const id=query.from.id;
-    if (query.message?.chat.type!=='private' || query.message.chat.id!==id || !await isAdminPrivateChat(query,env)) return;
+    if (!await isPrivateAdminCallback(query,env)) return;
     const [,action,arg,page]=query.data.split(':');
-    await tgCall(env,'answerCallbackQuery',{callback_query_id:query.id});
-    return security(env,id,ctx,action,arg,Number(page)||0);
+    const answer=()=>tgCall(env,'answerCallbackQuery',{callback_query_id:query.id});
+    // Telegram 回调只能应答一次。解封失败时由外层异常处理向管理员弹窗。
+    if (action!=='unban') await answer();
+    await security(env,id,ctx,action,arg,Number(page)||0,query.message);
+    if (action==='unban') await answer();
 }
 
 // Mini App and Telegram webhooks can hit different KV edge caches. Serialize
@@ -2284,6 +2357,7 @@ export class AccessState {
         const {op,key,value,options} = await request.json();
         const storage = this.state.storage;
         return this.state.blockConcurrencyWhile(async () => {
+            if (op === 'album') return Response.json(await updateMediaGroup(storage,key,value));
             if (op === 'get') {
                 const recent = await storage.get(key);
                 if (recent && recent.keepUntil > Date.now()) {
@@ -2311,6 +2385,15 @@ export class AccessState {
     }
 }
 
+async function accessRequest(objects,name,request) {
+    const stub=objects.get(objects.idFromName(name));
+    const response=await stub.fetch('https://access.internal/',{
+        method:'POST',body:JSON.stringify(request)
+    });
+    if (!response.ok) throw new Error('Access state unavailable');
+    return response.json();
+}
+
 function consistentAccess(env) {
     const kv = env.TOPIC_MAP;
     const objects = env.ACCESS_STATE;
@@ -2322,12 +2405,7 @@ function consistentAccess(env) {
             if (op === 'delete') return kv.delete(key);
             return kv.get(key,options);
         }
-        const stub = objects.get(objects.idFromName(match[1]));
-        const response = await stub.fetch('https://access.internal/',{
-            method:'POST',body:JSON.stringify({op,key,value,options})
-        });
-        if (!response.ok) throw new Error('Access state unavailable');
-        return response.json();
+        return accessRequest(objects,match[1],{op,key,value,options});
     }
     return {
         get:(key,options)=>run('get',key,null,options),

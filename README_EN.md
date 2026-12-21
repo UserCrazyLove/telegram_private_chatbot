@@ -134,7 +134,7 @@ Send a regular message to reply to the visitor. Use `/menu` for topic controls, 
 ## Data and privacy
 
 - `TOPIC_MAP` stores topic mappings, permissions and moderation data. Up to ten text messages can wait for verification for six minutes. Review items expire after seven days and ban logs after 30 days. Expired logs do not lift permanent bans.
-- `ACCESS_STATE` uses SQLite Durable Objects to coordinate recent access changes between the Mini App and Telegram webhooks. Rate counters and template deduplication remain subject to KV eventual consistency.
+- `ACCESS_STATE` uses SQLite Durable Objects to coordinate recent access changes between the Mini App and Telegram webhooks. It also buffers media file IDs and captions for each album until dispatch and clears unclaimed items after about 60 seconds. Rate counters and template deduplication remain subject to KV eventual consistency.
 - Workers AI is off by default. Bind `AI` and enable it in `/security` to send up to 1,500 characters from eligible messages to the model. Suspicious results and inference errors go to manual review. Consider privacy requirements and Cloudflare usage charges before enabling it.
 
 ## Troubleshooting

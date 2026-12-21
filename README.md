@@ -134,7 +134,7 @@ Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$token/setWebho
 ## 数据与隐私
 
 - `TOPIC_MAP` 保存话题映射、权限和审核数据。验证前最多暂存 10 条文字，6 分钟过期。待审核消息保留 7 天，封禁日志保留 30 天。日志过期不会自动解除永久封禁。
-- `ACCESS_STATE` 使用 SQLite Durable Objects 协调验证页与 Telegram 消息入口的近期状态，降低跨节点缓存延迟导致的重复验证。频率统计与模板去重仍受 KV 最终一致性影响。
+- `ACCESS_STATE` 使用 SQLite Durable Objects 协调验证页与 Telegram 消息入口的近期状态，降低跨节点缓存延迟导致的重复验证。它还按相册暂存媒体文件 ID 和说明，合并发送时取出并删除，未取出的数据约 60 秒后清理。频率统计与模板去重仍受 KV 最终一致性影响。
 - Workers AI 默认关闭。绑定 `AI` 后可在 `/security` 开启。符合条件的消息最多取 1500 个字符提交给模型，判为可疑或调用报错时转人工审核。启用前请评估隐私要求和 Cloudflare 用量费用。
 
 ## 常见问题
