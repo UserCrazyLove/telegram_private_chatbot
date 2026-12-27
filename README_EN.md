@@ -111,7 +111,9 @@ Check for `ok=true`. From a regular account, send `/start`, complete verificatio
 
 | Command | Action |
 | --- | --- |
-| `/menu`, `/topics`, `/start` | Browse recent topics |
+| `/menu`, `/topics`, `/start` | Browse up to 40 recently created topics, eight per page. Reply to visitors in their admin group topics |
+| `/help` | List private admin commands and their arguments |
+| `/info ID` | View a visitor’s details and available contact link for an existing topic |
 | `/security`, `/antispam`, `/spamstats` | View daily statistics and manage protection levels, verification, media permissions and AI review |
 | `/review` | Inspect held messages, scores and reasons. Approval sends only text, captions and links |
 | `/banlog`, `/blacklist`, `/whitelist` | Browse ban history, banned users and trusted users |
@@ -144,6 +146,7 @@ Send a regular message to reply to the visitor. Use `/menu` for topic controls, 
 | Bot stops responding after an update | Verify `TOPIC_MAP`, `BOT_TOKEN` and `SUPERGROUP_ID` in production. HTTP 403 suggests mismatched webhook secrets. HTTP 503 can indicate a missing `WEBHOOK_SECRET` |
 | Verification fails or repeats | Open the latest button inside Telegram. Check `PUBLIC_ORIGIN`, the Turnstile hostname and the `ACCESS_STATE` binding |
 | Verified messages do not reach the group | Check `/review`, `/blacklist`, closed topics and the bot’s topic management permissions |
+| Direct chat button is missing or does not open | Send `/info` in the topic for a fresh card. The bot prefers the current public username. Without one, [Telegram privacy settings](https://core.telegram.org/bots/api#chatfullinfo) may restrict ID links. Reply in the topic to reach the visitor through the bot. |
 | Admin buttons or names look outdated | Send `/menu` or `/security` again to open a fresh panel |
 
 ## Development and license

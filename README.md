@@ -111,7 +111,9 @@ Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$token/setWebho
 
 | 指令 | 操作 |
 | --- | --- |
-| `/menu`、`/topics`、`/start` | 打开最近话题列表 |
+| `/menu`、`/topics`、`/start` | 浏览最近创建的话题，每页 8 条，最多 40 条。回复访客请到管理群对应话题 |
+| `/help` | 查看管理员私聊指令及参数 |
+| `/info ID` | 查看已有话题的访客资料和私聊入口 |
 | `/security`、`/antispam`、`/spamstats` | 查看今日统计，切换防护等级、验证模式、媒体权限和 AI 审核 |
 | `/review` | 查看可疑内容、风险分数和命中原因。放行时只发送文字、说明和链接 |
 | `/banlog`、`/blacklist`、`/whitelist` | 查看封禁记录、黑名单和信任用户 |
@@ -144,6 +146,7 @@ Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$token/setWebho
 | 更新后机器人不回复 | 检查生产环境 `TOPIC_MAP`、`BOT_TOKEN` 和 `SUPERGROUP_ID`。Webhook 返回 403 时核对双方密钥，503 时检查 `WEBHOOK_SECRET` 是否缺失 |
 | 验证页打不开或反复验证 | 在 Telegram 内打开最新按钮，核对 `PUBLIC_ORIGIN`、Turnstile 域名和 `ACCESS_STATE` 绑定 |
 | 验证通过但管理群没有消息 | 查看 `/review`、`/blacklist`、话题关闭状态和机器人管理话题权限 |
+| “点击私聊”缺失或无法打开 | 在对应话题发送 `/info` 获取新卡片。机器人优先使用当前公开用户名。没有用户名时，[Telegram 隐私设置](https://core.telegram.org/bots/api#chatfullinfo)可能限制 ID 链接。可直接在话题中回复，由机器人转达。 |
 | 管理员看不到新按钮或昵称 | 重新发送 `/menu` 或 `/security`，历史消息不会自动刷新 |
 
 ## 开发与许可

@@ -375,10 +375,7 @@ function isKnownAdminCommand(cmd) {
     return ADMIN_COMMANDS.some(c => c.command === cmd);
 }
 
-// 转义用户可控文本中的 Markdown 保留字符，避免 parse_mode 解析失败
-function escapeMd(text) {
-    return (text || "").toString().replace(/([_*`\[\]])/g, "\\$1");
-}
+
 // ---------------- 话题控制面板 ----------------
 
 // Keep display names separate from callback IDs and admin identities.
@@ -428,13 +425,13 @@ function buildPanelKeyboard(state, userId) {
     return { inline_keyboard: [row1, row2, row3, [panelButton("📢 标记最近消息为广告并封禁", "spam", userId)]] };
 }
 
-async function getUserState(env, userId) {
+async function getUserState(env, userId, displayName) {
     const rec = await safeGetJSON(env, `user:${userId}`, null);
     const verified = await env.TOPIC_MAP.get(`verified:${userId}`);
     const banned = await env.TOPIC_MAP.get(`banned:${userId}`);
     return {
         rec,
-        displayName: await contactForAdmin(env,userId,rec),
+        displayName: displayName ?? await contactForAdmin(env,userId,rec),
         closed: !!(rec && rec.closed),
         banned: !!banned,
         verified: verifiedV6(verified),
@@ -442,20 +439,22 @@ async function getUserState(env, userId) {
     };
 }
 
-function buildPanelText(userId, threadId, state) {
-    const status = [];
-    if (state.banned) status.push("⛔ 已封禁");
-    if (state.closed) status.push("🚫 已关闭");
-    if (state.trusted) status.push("🌟 永久信任");
-    else if (state.verified) status.push("✅ 已验证");
-    if (status.length === 0) status.push("✅ 正常");
-
-    return `🛠️ **控制面板**\n\n` +
-        `👤 用户: ${escapeMd(state.displayName || "未知")}\n` +
-        `🆔 UID: \`${userId}\`\n` +
-        `🧵 Topic: \`${threadId}\`\n` +
-        `状态: ${status.join(" / ")}\n\n` +
-        `点击按钮操作，或直接发送指令。`;
+// 使用 Telegram 实体标记可复制的内容，昵称中的 Markdown 字符按原文显示。
+function userCard(title,userId,threadId,state) {
+    const name=state.displayName || state.rec?.title || '未知';
+    const verify=state.trusted ? '🌟 永久信任' : state.verified ? '✅ 已验证' : '❌ 未验证';
+    const header=`${title}\n\nUID: ${userId}\nTopic ID: ${threadId}\n姓名: `;
+    const text=[
+        header+name,
+        '验证状态: '+verify,
+        '封禁状态: '+(state.banned?'🚫 已封禁':'✅ 正常'),
+        '对话状态: '+(state.closed?'🚫 已关闭':'✅ 正常')
+    ].join('\n');
+    return {text,entities:[
+        {type:'bold',offset:0,length:title.length},
+        {type:'code',offset:header.indexOf(String(userId)),length:String(userId).length},
+        {type:'code',offset:header.length,length:name.length}
+    ]};
 }
 
 // 下发并置顶控制面板；任何失败都不影响主流程
@@ -464,8 +463,7 @@ async function sendTopicPanel(env, userId, threadId, { pin = true } = {}) {
         const state = await getUserState(env, userId);
         const res = await tgCall(env, "sendMessage", withMessageThreadId({
             chat_id: env.SUPERGROUP_ID,
-            text: buildPanelText(userId, threadId, state),
-            parse_mode: "Markdown",
+            ...userCard('🛠️ 控制面板',userId,threadId,state),
             reply_markup: buildPanelKeyboard(state, userId),
             disable_notification: true
         }, threadId));
@@ -496,22 +494,49 @@ async function sendTopicPanel(env, userId, threadId, { pin = true } = {}) {
     }
 }
 
-// 就地刷新面板（按钮 + 文案），失败忽略
-async function refreshPanelMessage(query, env, userId, threadId) {
-    const messageId = query.message?.message_id;
-    if (!messageId) return;
-    try {
-        const state = await getUserState(env, userId);
-        await tgCall(env, "editMessageText", {
-            chat_id: env.SUPERGROUP_ID,
-            message_id: messageId,
-            text: buildPanelText(userId, threadId, state),
-            parse_mode: "Markdown",
-            reply_markup: buildPanelKeyboard(state, userId)
-        });
-    } catch (e) {
-        Logger.warn('panel_refresh_failed', { userId, threadId, error: String(e && e.message) });
+async function refreshPanelMessage(query,env,userId,threadId,page) {
+    const state=await getUserState(env,userId);
+    const keyboard=buildPanelKeyboard(state,userId);
+    if (query.message.chat.type==='private') {
+        const back=query.message.reply_markup?.inline_keyboard?.flat()
+            .find(btn=>/^t:list(?::\d+)?$/.test(btn.callback_data))?.callback_data;
+        keyboard.inline_keyboard.push([button('⬅️ 返回列表',page===undefined ? back || 't:list' : topicListData(page))]);
     }
+    return editConsoleMessage(query,env,{
+        ...userCard('🛠️ 控制面板',userId,threadId,state),
+        reply_markup:keyboard
+    });
+}
+
+// 用户名可能变更或被重新注册，跳转地址只取自 Telegram 当前返回的同一用户资料。
+async function sendUserInfo(env,userId,threadId,privateAdminId) {
+    const chat=await tgCall(env,'getChat',{chat_id:userId},2500).catch(()=>null);
+    const profile=chat?.ok && chat.result?.type==='private' && String(chat.result.id)===String(userId)
+        ? chat.result : null;
+    const name=contactName(profile,userId) || await env.TOPIC_MAP.get('name6:'+userId) || '';
+    const state=await getUserState(env,userId,name);
+    const card=userCard('👤 用户信息',userId,threadId,state);
+    const body={
+        chat_id:privateAdminId ?? env.SUPERGROUP_ID,
+        message_thread_id:privateAdminId ? undefined : threadId,
+        disable_notification:true,
+        ...card
+    };
+    const username=profile?.username || profile?.active_usernames?.[0];
+    const url=/^\w{1,32}$/.test(username || '') ? 'https://t.me/'+username
+        : profile && !profile.has_private_forwards ? 'tg://user?id='+userId : null;
+    if (url) {
+        const sent=await tgCall(env,'sendMessage',{
+            ...body,
+            text:card.text+'\n\n若无法私聊，请在管理群对应话题中直接回复。',
+            reply_markup:{inline_keyboard:[[{text:'💬 点击私聊',url}]]}
+        });
+        if (sent.ok || sent.error_code!==400) return sent;
+    }
+    const reason=profile?.has_private_forwards && !url
+        ? '对方未设置公开用户名，隐私设置限制了通过 ID 打开私聊。'
+        : '暂时无法生成私聊链接。';
+    return tgCall(env,'sendMessage',{...body,text:card.text+'\n\n'+reason+'\n请在管理群对应话题中直接回复。'});
 }
 
 // 统一执行管理员动作：指令与按钮共用同一套逻辑
@@ -563,12 +588,6 @@ async function performAdminAction(action, userId, threadId, env) {
             await env.TOPIC_MAP.delete(`verified:${userId}`);
             await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
             return { ok: true, toast: "验证已重置", text: "🔄 **验证重置**" };
-        case "info": {
-            const state = await getUserState(env, userId);
-            const verifyText = state.trusted ? "🌟 永久信任" : (state.verified ? "✅ 已验证" : "❌ 未验证");
-            const text = `👤 **用户信息**\nUID: \`${userId}\`\nTopic ID: \`${threadId}\`\n姓名: ${escapeMd(state.displayName || "未知")}\n验证状态: ${verifyText}\n封禁状态: ${state.banned ? "🚫 已封禁" : "✅ 正常"}\n对话状态: ${state.closed ? "🚫 已关闭" : "✅ 正常"}\nLink: [点击私聊](tg://user?id=${userId})`;
-            return { ok: true, toast: "用户信息已发送", text };
-        }
         default:
             return { ok: false, toast: "未知操作" };
     }
@@ -613,10 +632,17 @@ async function handleAdminCallback(query, env) {
     }
 
     if (action === "refresh") {
-        await tgCall(env, "answerCallbackQuery", { callback_query_id: query.id, text: "🔄 已刷新" });
-        if (isPrivateConsole) await refreshConsoleDetail(query, env, userId, threadId);
-        else await refreshPanelMessage(query, env, userId, threadId);
-        return;
+        const ok=await refreshPanelMessage(query,env,userId,threadId);
+        return answerPanelUpdate(env,query,ok);
+    }
+
+    if (action === "info") {
+        const sent=await sendUserInfo(env,userId,threadId,isPrivateConsole ? clickerId : undefined);
+        return tgCall(env,"answerCallbackQuery",{
+            callback_query_id:query.id,
+            text:sent.ok ? "✅ 用户信息已发送" : "⚠️ 用户信息发送失败，请稍后重试",
+            show_alert:!sent.ok
+        });
     }
 
     const result = await performAdminAction(action, userId, threadId, env);
@@ -630,14 +656,15 @@ async function handleAdminCallback(query, env) {
     if (result.ok) {
         const body = {
             chat_id: isPrivateConsole ? query.message?.chat?.id : env.SUPERGROUP_ID,
-            text: result.text,
-            parse_mode: "Markdown",
+            text: isPrivateConsole
+                ? [result.text.replaceAll('**',''),'UID: '+userId,'Topic ID: '+threadId].join('\n')
+                : result.text,
+            parse_mode: isPrivateConsole ? undefined : "Markdown",
             disable_notification: true
         };
         await tgCall(env, "sendMessage", isPrivateConsole ? body : withMessageThreadId(body, threadId));
 
-        if (isPrivateConsole) await refreshConsoleDetail(query, env, userId, threadId);
-        else await refreshPanelMessage(query, env, userId, threadId);
+        await refreshPanelMessage(query,env,userId,threadId);
     }
 
     Logger.info('admin_button_action', {
@@ -656,10 +683,14 @@ async function isAdminPrivateChat(msg, env) {
     return await isAdminUser(env, uid);
 }
 
-function consoleTopicButton(item) {
+function topicListData(page) {
+    return page ? 't:list:'+page : 't:list';
+}
+
+function consoleTopicButton(item,page) {
     const icon = item.closed ? "🚫" : "💬";
     const title = item.title || "未知";
-    return { text: `${icon} ${contactLabel(title,item.userId,true)}`, callback_data: `t:${item.userId}` };
+    return { text: `${icon} ${contactLabel(title,item.userId,true)}`, callback_data: `t:${item.userId}`+(page?':'+page:'') };
 }
 
 // 话题列表：thread_id 越大越新，据此排序取最近若干个
@@ -676,7 +707,7 @@ async function touchTopicIndex(env, userId, threadId) {
                 list = [];
             }
         }
-        list = list.filter(it => it && it.u !== userId);
+        list = list.filter(it => it && String(it.u) !== String(userId));
         list.unshift({ u: userId, t: Number(threadId) });
         if (list.length > CONFIG.CONSOLE_INDEX_MAX) list = list.slice(0, CONFIG.CONSOLE_INDEX_MAX);
         await env.TOPIC_MAP.put("idx:topics", JSON.stringify(list));
@@ -685,109 +716,89 @@ async function touchTopicIndex(env, userId, threadId) {
     }
 }
 
-async function loadRecentTopics(env) {
-    let idx = [];
-    const raw = await env.TOPIC_MAP.get("idx:topics");
-    if (raw) {
+// 同时读取最多 40 条话题和昵称，避免翻页时逐个请求 KV。
+async function readTopicRows(env,ids) {
+    const users=[...new Set(ids.map(String).filter(id=>/^[1-9]\d{0,15}$/.test(id)))];
+    if (!users.length) return [];
+    const values=await env.TOPIC_MAP.get(users.flatMap(id=>['user:'+id,'name6:'+id]));
+    const items=[];
+    for (const userId of users) {
+        let rec;
         try {
-            const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed)) idx = parsed;
-        } catch (e) {
-            idx = [];
+            rec=JSON.parse(values.get('user:'+userId) || 'null');
+        } catch {
+            continue;
         }
-    }
-
-    if (idx.length > 0) {
-        const items = [];
-        for (const it of idx.slice(0, CONFIG.CONSOLE_MAX_TOPICS)) {
-            if (!it || !it.u) continue;
-            const rec = await safeGetJSON(env, `user:${it.u}`, null);
-            if (!rec || !rec.thread_id) continue;
-            items.push({
-                userId: it.u,
-                threadId: Number(rec.thread_id),
-                title: rec.title || "未知",
-                closed: !!rec.closed
-            });
-        }
-        return items;
-    }
-
-    // 索引缺失（老数据）：有限扫描一次并重建索引
-    const keys = await getAllKeys(env, "user:");
-    const collected = [];
-    for (const { name } of keys.slice(0, CONFIG.CONSOLE_SCAN_LIMIT)) {
-        const rec = await safeGetJSON(env, name, null);
-        if (!rec || !rec.thread_id) continue;
-        collected.push({
-            userId: Number(name.slice(5)),
-            threadId: Number(rec.thread_id),
-            title: rec.title || "未知",
-            closed: !!rec.closed
+        if (!rec?.thread_id) continue;
+        items.push({
+            userId, threadId:Number(rec.thread_id), closed:!!rec.closed,
+            title:values.get('name6:'+userId) || rec.title || '未知'
         });
     }
-    collected.sort((a, b) => b.threadId - a.threadId);
-    const top = collected.slice(0, CONFIG.CONSOLE_INDEX_MAX);
-    if (top.length > 0) {
-        await env.TOPIC_MAP.put("idx:topics", JSON.stringify(top.map(i => ({ u: i.userId, t: i.threadId }))));
+    return items;
+}
+
+async function loadRecentTopics(env) {
+    const idx=await safeGetJSON(env,'idx:topics',[]);
+    if (Array.isArray(idx) && idx.length) {
+        const items=await readTopicRows(env,idx.slice(0,CONFIG.CONSOLE_INDEX_MAX).map(it=>it?.u));
+        if (items.length) return items;
     }
-    return top.slice(0, CONFIG.CONSOLE_MAX_TOPICS);
+    // 索引缺失或全部失效时，在有限范围内查找旧话题。
+    const {keys}=await env.TOPIC_MAP.list({prefix:'user:',limit:CONFIG.CONSOLE_SCAN_LIMIT});
+    const items=await readTopicRows(env,keys.map(k=>k.name.slice(5)));
+    items.sort((a,b)=>b.threadId-a.threadId);
+    if (items.length) {
+        const next=items.map(it=>({u:it.userId,t:it.threadId}));
+        await env.TOPIC_MAP.put('idx:topics',JSON.stringify(next)).catch(()=>Logger.warn('topic_index_rebuild_failed'));
+    }
+    return items;
 }
 
-async function buildConsoleView(env) {
-    const items = await loadRecentTopics(env);
-    const rows = await Promise.all(items.map(async it => {
-        const title = await env.TOPIC_MAP.get('name6:'+it.userId) || it.title;
-        return [consoleTopicButton({...it,title})];
-    }));
-    rows.push([button("🛡 安全中心", "s:home")]);
-    rows.push([{ text: "🔄 刷新列表", callback_data: "t:list" }]);
-
-    const text = items.length === 0
-        ? "🛠️ **管理控制台**\n\n暂无进行中的话题。\n用户私聊机器人并完成验证后，这里会出现对应话题。"
-        : `🛠️ **管理控制台**\n\n最近 **${items.length}** 个话题\n\n点击话题查看详情并操作。`;
-
-    return { text, reply_markup: { inline_keyboard: rows } };
+async function buildConsoleView(env,requestedPage=0) {
+    const items=await loadRecentTopics(env);
+    const size=CONFIG.CONSOLE_MAX_TOPICS;
+    const pages=Math.max(1,Math.ceil(items.length/size));
+    const page=Math.min(requestedPage,pages-1);
+    const rows=items.slice(page*size,(page+1)*size).map(it=>[consoleTopicButton(it,page)]);
+    const nav=[];
+    if (page>0) nav.push(button('上一页',topicListData(page-1)));
+    if (page+1<pages) nav.push(button('下一页',topicListData(page+1)));
+    if (nav.length) rows.push(nav);
+    rows.push([button('🛡 安全中心','s:home')],[button('🔄 刷新列表',topicListData(page))]);
+    const text=items.length
+        ? `🛠️ 管理控制台\n\n最近话题：${items.length} 个\n第 ${page+1} / ${pages} 页\n\n选择话题查看详情。\n回复访客请在管理群对应话题中发送消息。`
+        : '🛠️ 管理控制台\n\n暂无话题。\n访客的消息通过审核并送达管理群后，话题会显示在这里。';
+    return {text,reply_markup:{inline_keyboard:rows}};
 }
 
-async function sendConsole(env, chatId) {
-    const view = await buildConsoleView(env);
-    await tgCall(env, "sendMessage", {
-        chat_id: chatId,
-        text: view.text,
-        parse_mode: "Markdown",
-        reply_markup: view.reply_markup
-    });
-}
-
-// 话题详情：复用群内面板的文案与按钮，追加返回入口
-async function buildConsoleDetail(env, userId, threadId) {
-    const state = await getUserState(env, userId);
-    const keyboard = buildPanelKeyboard(state, userId);
-    keyboard.inline_keyboard.push([{ text: "⬅️ 返回列表", callback_data: "t:list" }]);
-    return { text: buildPanelText(userId, threadId, state), reply_markup: keyboard };
+async function sendConsole(env,chatId) {
+    const view=await buildConsoleView(env);
+    return tgCall(env,'sendMessage',{chat_id:chatId,...view});
 }
 
 async function editConsoleMessage(query, env, view) {
-    const messageId = query.message?.message_id;
-    const chatId = query.message?.chat?.id;
-    if (!messageId || !chatId) return;
+    const messageId=query.message?.message_id;
+    const chatId=query.message?.chat?.id;
+    if (!messageId || !chatId) return false;
     try {
-        await tgCall(env, "editMessageText", {
-            chat_id: chatId,
-            message_id: messageId,
-            text: view.text,
-            parse_mode: "Markdown",
-            reply_markup: view.reply_markup
+        const result=await tgCall(env, "editMessageText", {
+            chat_id:chatId, message_id:messageId, ...view
         });
+        if (result.ok || normalizeTgDescription(result.description).includes('message is not modified')) return true;
+        Logger.warn('console_edit_failed',{description:result.description});
     } catch (e) {
-        Logger.warn('console_edit_failed', { error: String(e && e.message) });
+        Logger.warn('console_edit_failed',{error:String(e.message)});
     }
+    return false;
 }
 
-async function refreshConsoleDetail(query, env, userId, threadId) {
-    if (!threadId) return;
-    await editConsoleMessage(query, env, await buildConsoleDetail(env, userId, threadId));
+function answerPanelUpdate(env,query,ok) {
+    return tgCall(env,'answerCallbackQuery',{
+        callback_query_id:query.id,
+        text:ok ? '🔄 已刷新' : '⚠️ 无法更新面板，请发送 /menu 重新打开',
+        show_alert:!ok
+    });
 }
 
 function isPrivateAdminCallback(query,env) {
@@ -805,12 +816,13 @@ async function handleConsoleCallback(query, env) {
         return;
     }
 
-    const arg = (query.data || "").slice(2);
-
+    const match=/^t:(list|[1-9]\d{0,15})(?::(\d{1,3}))?$/.exec(query.data);
+    if (!match) return answerPanelUpdate(env,query,false);
+    const [,arg,pageText]=match;
+    const page=Number(pageText || 0);
     if (arg === "list") {
-        await tgCall(env, "answerCallbackQuery", { callback_query_id: query.id, text: "🔄 已刷新" });
-        await editConsoleMessage(query, env, await buildConsoleView(env));
-        return;
+        const ok=await editConsoleMessage(query,env,await buildConsoleView(env,page));
+        return answerPanelUpdate(env,query,ok);
     }
 
     const userId = Number(arg);
@@ -826,41 +838,58 @@ async function handleConsoleCallback(query, env) {
         return;
     }
 
-    await tgCall(env, "answerCallbackQuery", { callback_query_id: query.id });
-    await editConsoleMessage(query, env, await buildConsoleDetail(env, userId, Number(rec.thread_id)));
+    const ok=await refreshPanelMessage(query,env,userId,Number(rec.thread_id),page);
+    return answerPanelUpdate(env,query,ok);
 }
 
-// 管理员私聊：只回控制台卡片，不做客服转发
-async function handleAdminPrivateChat(msg, env, ctx) {
-    const chatId = msg.chat.id;
-    const parsed = parseCommand(msg.text || "");
+const PRIVATE_USER_COMMANDS={
+    info:'查看用户信息',ban:'封禁',unban:'解封',trust:'永久信任',untrust:'取消信任',reverify:'重新验证'
+};
+const PRIVATE_SECURITY_COMMANDS={
+    security:'安全中心',review:'待审核消息',blacklist:'黑名单',whitelist:'白名单',
+    banlog:'封禁日志',templates:'模板库',wordlist:'广告词库'
+};
 
-    // 普通文本静默忽略，避免每条消息都多一条回复
+function privateHelp() {
+    return [
+        '🛠️ 管理员私聊指令','',
+        '/menu — 最近话题',
+        ...Object.entries(PRIVATE_SECURITY_COMMANDS).map(([cmd,label])=>`/${cmd} — ${label}`),
+        '', '用户管理（请填写数字 ID）',
+        ...Object.entries(PRIVATE_USER_COMMANDS).map(([cmd,label])=>`/${cmd} 用户ID — ${label}`),
+        '', '过滤规则',
+        '/addword 规则 — 添加规则',
+        '/delword 规则 — 删除规则',
+        '/threshold 分数 — 设置送审分数（1–100）',
+        '', '回复访客、关闭或恢复话题，请前往管理群对应话题。'
+    ].join('\n');
+}
+
+// 管理员私聊只处理指令，普通消息不会发送给当前面板中的访客。
+async function handleAdminPrivateChat(msg,env,ctx) {
+    const chatId=msg.chat.id;
+    const parsed=parseCommand(msg.text || '');
     if (!parsed) return;
-
-    if (['security','antispam','spamstats','review','addword','delword','wordlist','blacklist','whitelist','banlog','templates','trust','untrust','reverify','ban','unban','threshold'].includes(parsed.cmd)) {
-        return security(env,chatId,ctx,parsed.cmd,parsed.args);
+    const {cmd,args}=parsed;
+    if (['start','menu','topics'].includes(cmd)) return sendConsole(env,chatId);
+    if (cmd==='help') return say(env,chatId,privateHelp());
+    if (Object.hasOwn(PRIVATE_USER_COMMANDS,cmd)) {
+        if (!/^[1-9]\d{0,15}$/.test(args) || !Number.isSafeInteger(Number(args))) {
+            return say(env,chatId,`用法：/${cmd} 用户ID\n请填写对方的 Telegram 数字 ID。`);
+        }
+        if (cmd==='info') {
+            const rec=await safeGetJSON(env,'user:'+args,null);
+            if (!rec?.thread_id) return say(env,chatId,'该用户尚未建立话题。\n请检查用户 ID。');
+            return sendUserInfo(env,Number(args),rec.thread_id,chatId);
+        }
+        return security(env,chatId,ctx,cmd,args);
     }
-    if (parsed.cmd === "start" || parsed.cmd === "menu" || parsed.cmd === "topics") {
-        await sendConsole(env, chatId);
-        return;
+    if (Object.hasOwn(PRIVATE_SECURITY_COMMANDS,cmd) ||
+        ['antispam','spamstats','addword','delword','threshold'].includes(cmd)) {
+        return security(env,chatId,ctx,cmd,args);
     }
-
-    if (parsed.cmd === "help") {
-        const lines = ADMIN_COMMANDS.map(c => `/${c.command} — ${c.description}`).join("\n");
-        await tgCall(env, "sendMessage", {
-            chat_id: chatId,
-            text: `❓ **管理员指令**\n\n${lines}\n\n💡 群里的话题内有常驻面板；私聊发送 /menu 打开控制台。`,
-            parse_mode: "Markdown"
-        });
-        return;
-    }
-
-    await tgCall(env, "sendMessage", {
-        chat_id: chatId,
-        text: "ℹ️ 管理员指令需在**群组话题内**执行。\n\n私聊发送 /menu 打开控制台。",
-        parse_mode: "Markdown"
-    });
+    const hint=isKnownAdminCommand(cmd) ? '请在管理群对应话题内使用此指令。' : '无法识别该指令。';
+    return say(env,chatId,hint+'\n/help — 查看私聊指令\n/menu — 打开管理控制台');
 }
 // 获取所有 KV keys（处理分页）
 async function getAllKeys(env, prefix) {
@@ -1321,6 +1350,12 @@ async function handleAdminReply(msg, env, ctx) {
   // /menu：在当前话题重新下发控制面板（不重复置顶）
   if (parsed && parsed.cmd === "menu") {
       await sendTopicPanel(env, userId, threadId, { pin: false });
+      return;
+  }
+
+  if (parsed?.cmd === "info") {
+      const sent=await sendUserInfo(env,userId,threadId);
+      if (!sent.ok) Logger.warn('user_info_send_failed',{userId,threadId,description:sent.description});
       return;
   }
 
@@ -2199,7 +2234,20 @@ async function security(env, admin, ctx, action='home', arg='', page=0, message)
     const cfg=await protection(env);
     const rows=[];
     const b=(label,cmd)=>button(label,'s:'+cmd);
-    const show=(text)=>say(env,admin,text.slice(0,4000),[...rows,[b('🛡 安全中心','home'),button('话题列表','t:list')]]);
+    // 先发完整正文，最后一段才附操作按钮，避免管理员只看到部分内容就放行。
+    const show=async text=>{
+        while (text.length>4096) {
+            let end=text.lastIndexOf('\n',4095)+1;
+            if (!end) end=/[\uD800-\uDBFF]/.test(text[4095]) ? 4095 : 4096;
+            const part=text.slice(0,end);
+            text=text.slice(end);
+            if (part.trim()) {
+                const sent=await say(env,admin,part);
+                if (!sent.ok) return sent;
+            }
+        }
+        return say(env,admin,text.trim()?text:'请选择操作。',[...rows,[b('🛡 安全中心','home'),button('话题列表','t:list')]]);
+    };
     const save=async()=>{await putKV(env,'security6',cfg); return show('设置已保存。');};
     const toggles={local:'本地验证',media:'媒体限制',links:'链接检测',auto:'自动封禁',ai:'AI 审核',raid:'紧急防护'};
     if (action==='toggle' && Object.hasOwn(toggles,arg)) {
@@ -2209,7 +2257,8 @@ async function security(env, admin, ctx, action='home', arg='', page=0, message)
         return save();
     }
     if (action==='level' && /^[0-4]$/.test(arg)) { cfg.level=Number(arg); return save(); }
-    if (action==='threshold' && Number(arg)>=1 && Number(arg)<=100) {
+    if (action==='threshold') {
+        if (!/^(?:[1-9]\d?|100)$/.test(arg)) return show('用法：/threshold 分数\n请输入 1 至 100 的整数。');
         cfg.threshold=Number(arg); cfg.level=4; return save();
     }
     if (action==='extend' || action==='resume') {
@@ -2237,7 +2286,13 @@ async function security(env, admin, ctx, action='home', arg='', page=0, message)
     if (action==='wordlist') {
         const cats=Object.keys(categories).map(k=>b((cfg.disabled.includes(k)?'❌ ':'✅ ')+k,'category:'+k));
         while (cats.length) rows.push(cats.splice(0,2));
-        return show('点击切换内置分类。自定义强制规则命中将封禁，+ 表示同时包含。\n/addword 高价收币+秒结\n/delword 高价收币+秒结\n'+cfg.words.join('\n'));
+        return show([
+            '点击按钮切换内置分类。',
+            '多个条件用 + 连接，全部满足才会命中。',
+            cfg.auto?'命中自定义规则后自动封禁。':'命中自定义规则后送审。',
+            '', '/addword 高价收币+秒结', '/delword 高价收币+秒结',
+            '', '当前自定义规则', ...(cfg.words.length?cfg.words:['暂无规则'])
+        ].join('\n'));
     }
     if (['trust','untrust','unban','reverify','ban'].includes(action) && /^\d{1,16}$/.test(arg)) {
         const result=await performAdminAction(action==='reverify'?'reset':action,arg,null,env);
@@ -2250,7 +2305,7 @@ async function security(env, admin, ctx, action='home', arg='', page=0, message)
             }).catch(e=>Logger.warn('unban_keyboard_refresh_failed',{error:String(e)})));
         }
         const hint=action==='unban' && result.ok ? '\n用户可发送 /start 重新验证。' : '';
-        return show(result.toast+' · '+contactLabel(await contactForAdmin(env,arg),arg)+hint);
+        return show(result.toast+'\n用户：'+contactLabel(await contactForAdmin(env,arg),arg)+hint);
     }
     if (action==='forget' && /^[a-f0-9]{32}$/.test(arg)) {
         await kv.delete('spam6:'+arg); return show('模板已删除，用户需单独解封。');
@@ -2264,7 +2319,14 @@ async function security(env, admin, ctx, action='home', arg='', page=0, message)
         if (action==='item') {
             rows.push([b('放行文字','allow:'+arg),b('丢弃','drop:'+arg)], [b('封禁一天','temp:'+arg), b('永久封禁','reject:'+arg)]);
             if (hash) rows.push([b('封禁并标记模板','mark:'+arg)]);
-            return show(`用户 ${contactLabel(contactName(msg.from,id) || await contactForAdmin(env,id),id)} · ${rec.score} 分 · ${rec.reasons.join('、') || '极严模式'}\n${new Date(rec.now).toISOString()}\n仅展示并可放行文字、说明及链接\n\n${content(msg)}`);
+            const label=contactLabel(contactName(msg.from,id) || await contactForAdmin(env,id),id);
+            return show([
+                '用户：'+label,
+                '风险分数：'+rec.score,
+                '命中原因：'+(rec.reasons.join('、') || '极严模式'),
+                '时间：'+new Date(rec.now).toISOString(),
+                '', '仅展示并可放行文字、说明及链接', '', content(msg)
+            ].join('\n'));
         }
         if (action==='allow') {
             if (await kv.get('banned:'+id) || !verifiedV6(await kv.get('verified:'+id))) return show('用户已封禁或验证失效。');
@@ -2280,7 +2342,7 @@ async function security(env, admin, ctx, action='home', arg='', page=0, message)
         }
         await kv.delete(key);
         rows.push([b('继续审核','review')]);
-        return show('已处理 · '+contactLabel(contactName(msg.from,id) || await contactForAdmin(env,id),id));
+        return show('已处理\n用户：'+contactLabel(contactName(msg.from,id) || await contactForAdmin(env,id),id));
     }
     const prefixes={review:'review6:',blacklist:'banned:',whitelist:'white6:',banlog:'log6:',templates:'spam6:'};
     if (Object.hasOwn(prefixes,action)) {
@@ -2305,7 +2367,8 @@ async function security(env, admin, ctx, action='home', arg='', page=0, message)
                         if (banned) rows.push([b('解封 '+contactLabel(display,id,true),'unban:'+id)]);
                     }
                     const {display,banned}=logUsers.get(id);
-                    lines.push(new Date(r.now).toISOString()+' '+contactLabel(display,id)+(banned?'':'（当前未封禁）')+' '+r.reason);
+                    lines.push('', '用户：'+contactLabel(display,id)+(banned?'':'（当前未封禁）'),
+                        '时间：'+new Date(r.now).toISOString(), '原因：'+(r.reason || '未记录'));
                 }
             } else if (action==='templates') {
                 const source=await kv.get(name);
@@ -2333,11 +2396,27 @@ async function security(env, admin, ctx, action='home', arg='', page=0, message)
     rows.push([b('广告词库','wordlist'),b('模板库','templates'),b('待审核','review')],
         [b('黑名单','blacklist'),b('白名单','whitelist'),b('封禁日志','banlog')],
         [b('极严 30 分钟','extend'),b('结束应急','resume')]);
-    return show(`🛡 安全中心 v6.0 · ${raid?'应急极严':levels[cfg.level]}\n验证 ${cfg.local?'本地两轮':webReady(env)?'Turnstile':'Turnstile 未配置'}\n今日 UTC 通过 ${counts.pass} / 失败 ${counts.fail}\n封禁 ${counts.ban} · 限制媒体 ${counts.media} · 送审 ${counts.review}\n自定义送审分数 /threshold ${cfg.threshold}\n/trust 用户ID  /reverify 用户ID\n/ban 用户ID  /unban 用户ID`);
+    return show([
+        '🛡 安全中心 v6.0',
+        '防护等级：'+(raid?'应急极严':levels[cfg.level]),
+        '验证方式：'+(cfg.local?'本地两轮':webReady(env)?'Turnstile':'Turnstile 未配置'),
+        '自定义送审分数：'+cfg.threshold,
+        '', '今日统计（UTC）',
+        '验证通过：'+counts.pass,
+        '验证失败：'+counts.fail,
+        '封禁：'+counts.ban,
+        '限制媒体：'+counts.media,
+        '送审：'+counts.review,
+        '', '管理指令',
+        ...Object.keys(PRIVATE_USER_COMMANDS).map(cmd=>'/'+cmd+' 用户ID'),
+        '/threshold 分数', '/help'
+    ].join('\n'));
 }
 async function securityCallback(query,env,ctx) {
     const id=query.from.id;
-    if (!await isPrivateAdminCallback(query,env)) return;
+    if (!await isPrivateAdminCallback(query,env)) {
+        return tgCall(env,'answerCallbackQuery',{callback_query_id:query.id,text:'请使用管理员账号在私聊中操作',show_alert:true});
+    }
     const [,action,arg,page]=query.data.split(':');
     const answer=()=>tgCall(env,'answerCallbackQuery',{callback_query_id:query.id});
     // Telegram 回调只能应答一次。解封失败时由外层异常处理向管理员弹窗。

@@ -6,7 +6,14 @@ import worker from './worker.js';
 function fixture(t, respond, {deferJobs=false}={}) {
     const db=new Map(), calls=[], jobs=[];
     const kv={
-        async get(k,opt){ const v=db.get(k)??null; return opt?.type==='json'?JSON.parse(v):v; },
+        async get(k,opt){
+            if (Array.isArray(k)) {
+                assert.ok(k.length>0 && k.length<=100);
+                return new Map(k.map(key=>[key,db.get(key)??null]));
+            }
+            const v=db.get(k)??null;
+            return opt?.type==='json'?JSON.parse(v):v;
+        },
         async put(k,v,opt){ assert.ok(!opt || opt.expirationTtl>=60); db.set(k,v); },
         async delete(k){db.delete(k);},
         async list({prefix,limit=1000}){return {list_complete:true,keys:[...db.keys()].filter(x=>x.startsWith(prefix)).sort().slice(0,limit).map(name=>({name}))};}
@@ -237,6 +244,261 @@ test('failed topic changes and replies do not report success or grant media acce
     assert.match(f.calls.at(-1).text,/失败/);
 });
 
+test('admin private help describes private commands and validates arguments',async t=>{
+    const f=fixture(t);
+    await f.send(1,'/help');
+    const help=f.calls.at(-1).text;
+    assert.match(help,/^\/security /m);
+    assert.match(help,/^\/ban 用户ID/m);
+    assert.doesNotMatch(help,/\/cleanup|\/close|\*\*/);
+    for(const cmd of ['/ban','/trust @someone','/reverify 0','/unban 00022','/threshold 105','/threshold 1.2','/info']) {
+        await f.send(1,cmd);
+        assert.ok(f.calls.at(-1).text.includes('用法'),cmd);
+    }
+    assert.ok(!f.db.has('security6'));
+    await f.send(1,'/info 22');
+    assert.match(f.calls.at(-1).text,/暂无话题|尚未建立话题/);
+    f.topic(22,800);
+    await f.send(1,'/info@my_bot 22');
+    const card=f.calls.at(-1);
+    assert.equal(card.chat_id,1);
+    assert.equal(card.message_thread_id,undefined);
+    assert.match(card.text,/^UID: 22\nTopic ID: 800$/m);
+    assert.ok(!f.calls.some(c=>c.api==='copyMessage' || c.api==='createForumTopic'));
+});
+
+test('private admin messages separate statistics, instructions and review fields by line',async t=>{
+    const f=fixture(t);
+    await f.send(1,'/security');
+    const home=f.calls.at(-1).text;
+    for(const label of ['验证通过','验证失败','封禁','限制媒体','送审']) {
+        assert.ok(home.split('\n').some(line=>line.startsWith(label) && line.endsWith('0')),label);
+    }
+    for (const cmd of ['ban','unban','trust','untrust','reverify']) {
+        assert.ok(home.split('\n').includes('/'+cmd+' 用户ID'));
+    }
+    f.db.set('verified:22','v6');
+    await f.send(22,'商务推广\n第二行');
+    const id=f.keys('review6:')[0].split(':')[1];
+    await f.click(1,'s:item:'+id);
+    const review=f.calls.at(-1).text;
+    assert.match(review,/^风险分数.*\n命中原因.*\n时间/m);
+    assert.ok(review.endsWith('商务推广\n第二行'));
+    await f.click(1,'s:reject:'+id);
+    await f.send(1,'/banlog');
+    assert.match(f.calls.at(-1).text,/^用户.*22\n时间.*\n原因.*人工审核/m);
+});
+
+test('long review messages keep their final lines and only attach actions to the last part',async t=>{
+    const f=fixture(t);
+    f.db.set('verified:22','v6');
+    const text='商务推广\n'+'📦'.repeat(2020)+'\n最后一行';
+    await f.send(22,text);
+    const key=f.keys('review6:')[0];
+    const start=f.calls.length;
+    await f.click(1,'s:item:'+key.split(':')[1]);
+    const parts=f.calls.slice(start).filter(c=>c.api==='sendMessage');
+    assert.ok(parts.length>1 && parts.every(c=>c.text.length<=4096 && c.text.isWellFormed()));
+    assert.ok(parts.map(p=>p.text).join('').endsWith(text));
+    assert.ok(parts.at(-1).reply_markup && parts.slice(0,-1).every(p=>!p.reply_markup));
+});
+
+test('topic pages skip stale entries and keep the return page after refresh',async t=>{
+    const f=fixture(t);
+    await useAccessState(f);
+    const idx=Array.from({length:18},(_,n)=>({u:n+20,t:n+800}));
+    for (const {u,t:thread} of idx.slice(8)) f.topic(u,thread);
+    f.db.set('idx:topics',JSON.stringify(idx));
+    await f.send(1,'/menu');
+    let menu=f.calls.at(-1);
+    const buttons=()=>menu.reply_markup.inline_keyboard.flat();
+    const click=async data=>{
+        assert.ok(buttons().some(b=>b.callback_data===data),data);
+        const start=f.calls.length;
+        await f.post({callback_query:{from:{id:1},id:'q',data,message:{
+            chat:{type:'private',id:1},message_id:90,reply_markup:menu.reply_markup
+        }}});
+        menu=f.calls.slice(start).find(c=>c.api==='editMessageText');
+        assert.ok(menu);
+    };
+    assert.equal(buttons().filter(b=>/^t:\d/.test(b.callback_data)).length,8);
+    await click('t:list:1');
+    await click('t:36:1');
+    await click('adm:refresh:36');
+    await click('t:list:1');
+    assert.ok(buttons().some(b=>b.callback_data==='t:37:1'));
+    await click('t:list');
+    assert.ok(buttons().some(b=>b.callback_data==='t:28'));
+});
+
+test('a private panel separates the three states and keeps special names literal',async t=>{
+    const f=fixture(t);
+    f.topic(22);
+    f.db.set('name6:22','[A] *B* _C_');
+    f.db.delete('verified:22');
+    f.db.set('banned:22','1');
+    f.db.set('user:22',JSON.stringify({thread_id:42,closed:true}));
+    await f.post({callback_query:{from:{id:1},id:'q',data:'t:22',message:{chat:{type:'private',id:1},message_id:94}}});
+    const view=f.calls.findLast(c=>c.api==='editMessageText');
+    assert.ok(!view.parse_mode && view.text.includes('[A] *B* _C_'));
+    assert.match(view.text,/验证状态.*未验证\n封禁状态.*已封禁\n对话状态.*已关闭/);
+    assert.ok(!view.text.includes('直接发送指令'));
+});
+
+for (const privateChat of [true,false]) test('admin buttons in '+(privateChat?'private console':'group topic'),async t=>{
+    const f=fixture(t,api=>api==='getChat' && {ok:true,result:{type:'private',id:22,username:'guest_22'}});
+    f.topic(22,741);
+    const chat=privateChat ? {type:'private',id:1} : {type:'supergroup',id:-100123};
+    if (privateChat) await f.send(1,'/menu');
+    else await f.reply(741,'/menu');
+    let menu=f.calls.at(-1);
+    async function press(data) {
+        const btn=menu.reply_markup.inline_keyboard.flat().find(b=>b.callback_data===data);
+        assert.ok(btn,data);
+        const start=f.calls.length;
+        await f.post({callback_query:{from:{id:1},id:'q',data:btn.callback_data,message:{
+            chat,message_id:99,message_thread_id:privateChat?undefined:741,reply_markup:menu.reply_markup
+        }}});
+        const calls=f.calls.slice(start);
+        const answers=calls.filter(c=>c.api==='answerCallbackQuery');
+        assert.equal(answers.length,1,data);
+        assert.ok(!answers[0].show_alert,data);
+        const edited=calls.find(c=>c.api==='editMessageText');
+        if (edited) menu=edited;
+        if (privateChat && data==='adm:ban:22') {
+            const receipt=calls.find(c=>c.api==='sendMessage');
+            assert.match(receipt.text,/用户已封禁\nUID: 22\nTopic ID: 741$/);
+            assert.ok(!receipt.parse_mode);
+        }
+        if (data==='adm:info:22') {
+            const card=calls.find(c=>c.api==='sendMessage');
+            assert.equal(String(card.chat_id),String(chat.id));
+            assert.equal(card.message_thread_id,privateChat?undefined:741);
+            assert.equal(card.reply_markup.inline_keyboard[0][0].url,'https://t.me/guest_22');
+        }
+    }
+    if (privateChat) await press('t:22');
+    for(const action of ['refresh','info','close','open','trust','untrust','reset','ban','unban','spam']) {
+        await press('adm:'+action+':22');
+    }
+    assert.ok(f.db.has('banned:22'));
+    if (privateChat) {
+        await press('t:list');
+        assert.ok(menu.text.includes('管理控制台'));
+    }
+});
+
+test('security center home buttons return a response, including topic navigation',async t=>{
+    const f=fixture(t);
+    f.env.AI={};
+    await f.send(1,'/security');
+    const menu=f.calls.at(-1);
+    for (const {callback_data:data} of menu.reply_markup.inline_keyboard.flat()) {
+        const start=f.calls.length;
+        await f.post({callback_query:{from:{id:1},id:'q',data,message:{
+            chat:{type:'private',id:1},message_id:99,reply_markup:menu.reply_markup
+        }}});
+        const calls=f.calls.slice(start);
+        assert.equal(calls.filter(c=>c.api==='answerCallbackQuery').length,1,data);
+        const view=calls.find(c=>c.api==='sendMessage' || c.api==='editMessageText');
+        assert.ok(view?.reply_markup,data);
+        if (data.startsWith('s:toggle:') || data.startsWith('s:level:')) assert.match(view.text,/已保存/);
+        else if (data==='t:list') assert.match(view.text,/管理控制台/);
+        else if (data!=='s:home') assert.ok(!view.text.includes('安全中心 v6'),data);
+    }
+});
+
+test('uneditable private menu reports the failure instead of confirming refresh',async t=>{
+    const f=fixture(t,api=>api==='editMessageText' && {ok:false,description:'Bad Request: message to edit not found'});
+    await f.post({callback_query:{from:{id:1},id:'q',data:'t:list',message:{chat:{type:'private',id:1},message_id:99}}});
+    const answers=f.calls.filter(c=>c.api==='answerCallbackQuery');
+    assert.equal(answers.length,1);
+    assert.ok(answers[0].show_alert);
+    assert.match(answers[0].text,/\/menu/);
+});
+
+test('refreshing an unchanged topic is successful',async t=>{
+    const f=fixture(t,api=>api==='editMessageText' && {ok:false,description:'Bad Request: message is not modified'});
+    f.topic(22);
+    await f.post({callback_query:{from:{id:1},id:'q',data:'adm:refresh:22',message:{
+        chat:{type:'supergroup',id:-100123},message_thread_id:42,message_id:99
+    }}});
+    assert.equal(f.calls.at(-1).api,'answerCallbackQuery');
+    assert.equal(f.calls.at(-1).show_alert,false);
+});
+
+test('non-admin clicks cannot reveal profiles or silently open security settings',async t=>{
+    const f=fixture(t);
+    f.topic(22);
+    for(const data of ['adm:info:22','t:22','s:home']) {
+        await f.click(3,data);
+        assert.equal(f.calls.at(-1).api,'answerCallbackQuery');
+        assert.equal(f.calls.at(-1).show_alert,true);
+    }
+    assert.ok(!f.calls.some(c=>['getChat','sendMessage','editMessageText'].includes(c.api)));
+});
+
+test('user info uses the current public username in the topic and private console',async t=>{
+    const f=fixture(t,api=>api==='getChat' && {ok:true,result:{
+        id:22,type:'private',first_name:'[昵称] * @not_the_user',username:'new_name',has_private_forwards:true
+    }});
+    f.topic(22,742);
+    f.db.set('name6:22','旧昵称 @old_name');
+    await f.reply(742,'/info');
+    await f.click(1,'adm:info:22');
+    const cards=f.calls.filter(c=>c.api==='sendMessage' && c.text.includes('用户信息'));
+    assert.deepEqual(cards.map(c=>[c.chat_id,c.message_thread_id]),[['-100123',742],[1,undefined]]);
+    for (const card of cards) {
+        assert.equal(card.reply_markup.inline_keyboard[0][0].url,'https://t.me/new_name');
+        assert.ok(!card.text.includes('old_name') && !card.text.includes('tg://'));
+        assert.match(card.text,/new_name/);
+    }
+});
+
+test('ID-based contact buttons respect privacy and never infer usernames from nicknames',async t=>{
+    let chat={ok:true,result:{id:22,type:'private',first_name:'Name @not_a_username'}};
+    const f=fixture(t,api=>api==='getChat' && chat);
+    f.topic(22,743);
+    f.db.set('name6:22','名字 @stale_name');
+    await f.reply(743,'/info');
+    assert.equal(f.calls.at(-1).reply_markup.inline_keyboard[0][0].url,'tg://user?id=22');
+    chat.result.has_private_forwards=true;
+    await f.reply(743,'/info');
+    assert.match(f.calls.at(-1).text,/隐私/);
+    for (const response of [chat,{ok:false,error_code:403},{ok:true,result:{id:33,type:'private',username:'wrong_user'}}]) {
+        chat=response;
+        await f.reply(743,'/info');
+        const card=f.calls.at(-1);
+        assert.ok(!card.reply_markup && !card.text.includes('tg://'));
+        assert.match(card.text,/话题.*回复/);
+    }
+});
+
+test('Telegram rejection of the contact button falls back to a plain info card',async t=>{
+    const f=fixture(t,(api,body)=>{
+        if (api==='getChat') return {ok:true,result:{id:22,type:'private',first_name:'Guest'}};
+        if (api==='sendMessage' && body.reply_markup) return {ok:false,error_code:400,description:'Bad Request: BUTTON_USER_PRIVACY_RESTRICTED'};
+    });
+    f.topic(22);
+    await f.click(1,'adm:info:22');
+    const cards=f.calls.filter(c=>c.api==='sendMessage');
+    assert.equal(cards.length,2);
+    assert.ok(!cards[1].reply_markup);
+    assert.match(cards[1].text,/话题.*回复/);
+    assert.equal(f.calls.at(-1).api,'answerCallbackQuery');
+});
+
+test('failed info delivery alerts the admin without claiming success or retrying rate limits',async t=>{
+    const f=fixture(t,api=>api==='sendMessage' && {ok:false,error_code:429});
+    f.topic(22);
+    await f.click(1,'adm:info:22');
+    assert.equal(f.calls.filter(c=>c.api==='sendMessage').length,1);
+    const answers=f.calls.filter(c=>c.api==='answerCallbackQuery');
+    assert.equal(answers.length,1);
+    assert.ok(answers[0].show_alert);
+    assert.match(answers[0].text,/失败/);
+});
+
 test('old topic buttons and replies cannot affect a remapped user',async t=>{
     const f=fixture(t);
     f.topic(22,705);
@@ -402,7 +664,7 @@ test('ban log unban restores access, updates the keyboard and keeps history',asy
         message_id:91,chat:{type:'private',id:1},text:log.text,reply_markup:log.reply_markup
     }}});
     assert.ok(!f.db.has('banned:22') && !f.db.has('verified:22'));
-    assert.ok(f.calls.some(c=>c.chat_id===1 && /已解封.*22\n.*\/start/.test(c.text)));
+    assert.ok(f.calls.some(c=>c.chat_id===1 && /已解封该用户\n用户：.*22\n.*\/start/.test(c.text)));
     assert.equal(f.keys('log6:').length,2);
     // Simulate an edge still listing the deleted KV key.
     f.db.set('banned:22','1');
